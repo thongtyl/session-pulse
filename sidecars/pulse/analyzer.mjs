@@ -1,0 +1,1060 @@
+// Pure Node.js transcript analyzer for Session Pulse (100% Pure Token, zero external deps).
+// Reads transcript.jsonl content and computes pure token totals, Base Context (Step 1),
+// session growth, cache hit rate, performance zone, token trend, and optimum score
+// using external config.json thresholds and model context windows.
+
+import { lstat, readdir, readFile, stat } from 'node:fs/promises';
+import { basename, join } from 'node:path';
+
+export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const LOOPBACK_ADDR_RE = /^(localhost|127\.0\.0\.1|\[::1\]):(\d{1,5})$/i;
+
+export const DEFAULT_CONFIG = {
+  defaultLang: 'vi',
+  perfWarn: 150_000,
+  perfCrit: 300_000,
+  contextWindows: {
+    gemini: 1_000_000,
+    claude: 200_000,
+    gpt: 200_000,
+    default: 1_000_000,
+  },
+};
+
+export function isValidConversationId(id) {
+  return typeof id === 'string' && UUID_RE.test(id.trim());
+}
+
+function isSafeLoopbackAddress(addr) {
+  const m = LOOPBACK_ADDR_RE.exec(String(addr || '').trim());
+  if (!m) return false;
+  const port = Number(m[2]);
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+export async function fetchConversationTitle(
+  conversationId,
+  { env = process.env, fetchImpl = globalThis.fetch, timeoutMs = 1500 } = {},
+) {
+  if (!isValidConversationId(conversationId)) return null;
+  const addr = String(env?.ANTIGRAVITY_LS_ADDRESS || '').trim();
+  const csrf = String(env?.ANTIGRAVITY_CSRF_TOKEN || '').trim();
+  if (!addr || !csrf || !isSafeLoopbackAddress(addr) || typeof fetchImpl !== 'function') {
+    return null;
+  }
+
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), Math.max(200, Number(timeoutMs) || 1500)) : null;
+  try {
+    const res = await fetchImpl(`http://${addr}/product.v1.ConversationService/GetConversation`, {
+      method: 'POST',
+      redirect: 'error',
+      headers: {
+        'Content-Type': 'application/json',
+        'Connect-Protocol-Version': '1',
+        'x-antigravity-csrf-token': csrf,
+      },
+      body: JSON.stringify({ conversationId: conversationId.trim() }),
+      signal: controller ? controller.signal : undefined,
+    });
+    if (!res || !res.ok) return null;
+    const json = await res.json();
+    const rawTitle =
+      (typeof json?.annotations?.title === 'string' && collapseWs(json.annotations.title)) ||
+      (typeof json?.state?.summary === 'string' && collapseWs(json.state.summary)) ||
+      '';
+    return rawTitle ? truncate(rawTitle, 120) : null;
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function normalizeContextWindows(rawWindows) {
+  const merged = { ...DEFAULT_CONFIG.contextWindows };
+  if (rawWindows && typeof rawWindows === 'object' && !Array.isArray(rawWindows)) {
+    for (const [k, v] of Object.entries(rawWindows)) {
+      const key = String(k).trim().toLowerCase();
+      if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      const n = Number(v);
+      const trunc = Number.isFinite(n) ? Math.trunc(n) : 0;
+      if (trunc > 0) {
+        merged[key] = trunc;
+      }
+    }
+  }
+  return merged;
+}
+
+function normalizeConfig(config) {
+  const rawWarn = Number(config?.perfWarn ?? config?.ctxWarn);
+  const rawCrit = Number(config?.perfCrit ?? config?.ctxCrit);
+  const warnInt = Number.isFinite(rawWarn) ? Math.trunc(rawWarn) : 0;
+  const critInt = Number.isFinite(rawCrit) ? Math.trunc(rawCrit) : 0;
+  const perfWarn = warnInt > 0 ? warnInt : DEFAULT_CONFIG.perfWarn;
+  const perfCrit = critInt > 0 ? critInt : DEFAULT_CONFIG.perfCrit;
+  const rawLang = String(config?.defaultLang || '').trim().toLowerCase();
+  const defaultLang = rawLang === 'en' || rawLang === 'vi' ? rawLang : DEFAULT_CONFIG.defaultLang;
+  return {
+    defaultLang,
+    perfWarn,
+    perfCrit: Math.max(perfWarn, perfCrit),
+    contextWindows: normalizeContextWindows(config?.contextWindows),
+  };
+}
+
+export async function loadConfig(configPath) {
+  try {
+    const raw = await readFile(configPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return structuredClone(DEFAULT_CONFIG);
+    }
+    return normalizeConfig(parsed);
+  } catch {
+    return structuredClone(DEFAULT_CONFIG);
+  }
+}
+
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function collapseWs(text) {
+  return String(text ?? '').replace(/\s+/g, ' ').trim();
+}
+
+function truncate(text, maxLen = 120) {
+  const s = String(text ?? '');
+  return s.length <= maxLen ? s : s.slice(0, Math.max(0, maxLen - 3)).trimEnd() + '...';
+}
+
+function fmtNum(n) {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(Math.round(n));
+}
+
+function fmtIdleDuration(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const totalMin = Math.floor(s / 60);
+  if (totalMin < 1) return '';
+  if (totalMin < 60) return `${totalMin}p`;
+  const h = Math.floor(totalMin / 60);
+  const rem = totalMin % 60;
+  return rem > 0 ? `${h}h${rem}p` : `${h}h`;
+}
+
+function parseIsoMs(ts) {
+  if (!ts) return null;
+  const ms = Date.parse(String(ts));
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function safeNonNegInt(val) {
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+}
+
+function unquoteArg(val) {
+  const s = String(val ?? '').trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    return s.slice(1, -1).replace(/\\\\/g, '\\').replace(/\\"/g, '"');
+  }
+  return s;
+}
+
+export function resolveContextWindow(modelName, contextWindows) {
+  const table = normalizeContextWindows(contextWindows);
+  const fallback = table.default || DEFAULT_CONFIG.contextWindows.default;
+  const low = String(modelName || '').trim().toLowerCase();
+  if (!low) return fallback;
+
+  if (Object.hasOwn(table, low) && table[low] > 0) {
+    return table[low];
+  }
+
+  const keys = Object.keys(table)
+    .filter((k) => k && k !== 'default' && table[k] > 0)
+    .sort((a, b) => b.length - a.length);
+  for (const k of keys) {
+    if (low.includes(k)) {
+      return table[k];
+    }
+  }
+  return fallback;
+}
+
+export function computePerfZone(currentContext, perfWarn, perfCrit) {
+  if (currentContext >= perfCrit) return 'red';
+  if (currentContext >= perfWarn) return 'yellow';
+  return 'green';
+}
+
+function getPerfAdvice(perfZone) {
+  if (perfZone === 'red') {
+    return 'Ngữ cảnh đã quá tải — nên lưu Handoff ngay khi cache còn nóng và mở phiên chat mới để tránh suy giảm chất lượng.';
+  }
+  if (perfZone === 'yellow') {
+    return 'Ngữ cảnh đang ở mức cao — theo dõi độ phình và cân nhắc /compact hoặc lưu Handoff trước khi nghỉ lâu (lúc cache còn nóng).';
+  }
+  return 'Ngữ cảnh đang nhẹ — tiếp tục làm việc thoải mái.';
+}
+
+function getPerfZoneLabel(perfZone) {
+  if (perfZone === 'red') return 'Ngữ cảnh quá tải';
+  if (perfZone === 'yellow') return 'Ngữ cảnh cao';
+  return 'Ngữ cảnh nhẹ';
+}
+
+function extractQuoteFallback(raw) {
+  const marker = /@\[Quote\]\s+is\s+a\s+\[Text Block\]:/i.exec(raw);
+  if (!marker) return '';
+  const after = raw.slice(marker.index + marker[0].length);
+  const stopIdx = after.search(/<\/ADDITIONAL_METADATA>|\r?\n\s*@\[/i);
+  const slice = stopIdx !== -1 ? after.slice(0, stopIdx) : after;
+  return collapseWs(slice);
+}
+
+function extractUserRequest(content) {
+  if (content === null || content === undefined) return '';
+  const raw = typeof content === 'string' ? content : JSON.stringify(content);
+  let body = raw;
+  const openMatch = /<USER_REQUEST>/i.exec(raw);
+  if (openMatch) {
+    const bodyStart = openMatch.index + openMatch[0].length;
+    const rest = raw.slice(bodyStart);
+    const closeIdx = rest.search(/<\/USER_REQUEST>/i);
+    if (closeIdx !== -1) {
+      body = rest.slice(0, closeIdx);
+    }
+  }
+  const cleaned = collapseWs(body);
+  if (!cleaned || /^@\[Quote\]$/i.test(cleaned)) {
+    const quoted = extractQuoteFallback(raw);
+    if (quoted) return quoted;
+  }
+  return collapseWs(cleaned.replace(/^@\[Quote\]\s*/i, '')) || cleaned;
+}
+
+function extractToolDetails(toolCalls) {
+  if (!Array.isArray(toolCalls)) return [];
+  const out = [];
+  for (const tc of toolCalls) {
+    if (tc && typeof tc === 'object') {
+      const name = tc.name || tc.tool_name || tc.function?.name;
+      if (!name) continue;
+      let args = tc.args ?? tc.arguments ?? tc.function?.arguments;
+      if (typeof args === 'string') {
+        try {
+          args = JSON.parse(args);
+        } catch {
+          args = null;
+        }
+      }
+      let summary = '';
+      if (args && typeof args === 'object') {
+        if (args.toolSummary) summary = unquoteArg(args.toolSummary);
+        else if (args.focus) summary = unquoteArg(args.focus);
+        else if (args.Role) {
+          summary = `${unquoteArg(args.TypeName || '')}: ${unquoteArg(args.Role)}`.replace(/^:\s*/, '');
+        } else if (args.Path) {
+          const cleanPath = unquoteArg(args.Path).replace(/\\/g, '/');
+          summary = basename(cleanPath) || cleanPath;
+        } else if (args.ToolName) {
+          summary = `${unquoteArg(args.ServerName || '')}.${unquoteArg(args.ToolName)}`.replace(/^\./, '');
+        } else if (args.query) summary = unquoteArg(args.query);
+        else if (args.CommandLine) summary = collapseWs(unquoteArg(args.CommandLine));
+      }
+      out.push({ name: String(name), summary: truncate(collapseWs(summary), 80) });
+    } else if (typeof tc === 'string' && tc) {
+      out.push({ name: tc, summary: '' });
+    }
+  }
+  return out;
+}
+
+function computeCurrentContext(contextSteps, peakCtx) {
+  const n = contextSteps.length;
+  if (n === 0) return 0;
+  if (n === 1) return contextSteps[0].input_tokens;
+  const lastIn = contextSteps[n - 1].input_tokens;
+  const prevIn = contextSteps[n - 2].input_tokens;
+  if (lastIn < prevIn * 0.65) return lastIn;
+  return Math.max(lastIn, prevIn) || peakCtx;
+}
+
+function analyzeOptimum(tokenSteps, peakCtx, overallCachePct, userTurns, contextWindow, effectiveWarn, effectiveCrit) {
+  const n = tokenSteps.length;
+  const stepToks = n > 0 ? tokenSteps.map((s) => s.total_tokens) : [0];
+  const contextSteps = tokenSteps.filter((s) => s.input_tokens > 0);
+  const baseContext = contextSteps.length > 0 ? contextSteps[0].input_tokens : 0;
+  const cCurr = computeCurrentContext(contextSteps, peakCtx);
+  const sessionGrowth = Math.max(0, cCurr - baseContext);
+
+  const w = n > 0 ? Math.max(3, Math.round(n / 4)) : 1;
+  const totalStepToks = stepToks.reduce((a, b) => a + b, 0);
+  const meanTokens = n > 0 ? totalStepToks / n : 0;
+  const recentToks = stepToks.slice(-w);
+  const marginalTokens = recentToks.reduce((a, b) => a + b, 0) / Math.max(1, recentToks.length);
+
+  const ctxPct = effectiveCrit > 0 ? cCurr / effectiveCrit : 0;
+  const ctxWindowPct = contextWindow > 0 ? Math.round((cCurr / contextWindow) * 1000) / 10 : 0;
+  const perfZone = computePerfZone(cCurr, effectiveWarn, effectiveCrit);
+  const perfAdvice = getPerfAdvice(perfZone);
+
+  const earlyThreshold = Math.min(50_000, effectiveWarn);
+  if ((n < 4 && cCurr < effectiveWarn) || (n < 6 && cCurr < earlyThreshold)) {
+    const turnTxt = userTurns > 0 ? ` (${userTurns} lượt hỏi)` : '';
+    return {
+      state: 'wait',
+      label: 'Mới bắt đầu',
+      score: 100,
+      perf_zone: perfZone,
+      perf_advice: perfAdvice,
+      base_context: baseContext,
+      current_context: cCurr,
+      session_growth: sessionGrowth,
+      context_window: contextWindow,
+      ctx_window_pct: ctxWindowPct,
+      ctx_pct: Math.round(ctxPct * 1000) / 10,
+      marginal_tokens: Math.round(marginalTokens),
+      mean_tokens: Math.round(meanTokens),
+      recent_cache_pct: Math.round(overallCachePct * 10) / 10,
+      delta_uncached: 0,
+      reason: `Mới ${n} bước${turnTxt}, ngữ cảnh ${fmtNum(cCurr)}/${fmtNum(contextWindow)} (${ctxWindowPct.toFixed(0)}%) — cứ tiếp tục thoải mái.`,
+    };
+  }
+
+  const wSer = Math.min(n, Math.max(3, Math.round(n / 4)));
+  const startIdx = Math.max(n > 1 ? 1 : 0, n - wSer);
+  const recent = tokenSteps.slice(startIdx);
+  const sumIn = recent.reduce((a, s) => a + s.input_tokens, 0);
+  const sumCached = recent.reduce((a, s) => a + s.cached_tokens, 0);
+  const sumUncached = recent.reduce((a, s) => a + s.uncached_input_tokens, 0);
+  const rCache = sumIn > 0 ? clamp(sumCached / sumIn, 0, 1) : clamp(overallCachePct / 100, 0, 1);
+  const deltaU = sumUncached / Math.max(1, recent.length);
+  const recentCachePct = rCache * 100;
+
+  const ctxFloor = Math.min(20_000, Math.floor(effectiveCrit * 0.2));
+  const u = clamp((cCurr - ctxFloor) / Math.max(1, effectiveCrit - ctxFloor), 0, 1.2);
+  const pCtx = clamp(u ** 1.7, 0, 1);
+  const pMiss = clamp((0.92 - rCache) / 0.52, 0, 1);
+  const pCreep = clamp((deltaU - 4_000) / 36_000, 0, 1);
+  const sCtx = cCurr <= 25_000 ? 0 : clamp(cCurr / 50_000, 0.2, 1);
+  const pEcon = sCtx * (0.55 * pMiss + 0.45 * pCreep);
+  const pDepth = clamp((n - 30) / 120, 0, 1);
+
+  const ratio = meanTokens > 0 ? marginalTokens / meanTokens : 1;
+  const burnToks = n > 0 ? tokenSteps.map((s) => s.uncached_input_tokens + s.output_tokens) : [0];
+  const burnMean = n > 0 ? burnToks.reduce((a, b) => a + b, 0) / n : 0;
+  const burnRecent = burnToks.slice(-w);
+  const burnMarginal = burnRecent.reduce((a, b) => a + b, 0) / Math.max(1, burnRecent.length);
+  const burnRatio = burnMean > 0 ? burnMarginal / burnMean : 1;
+  const pBurn = sCtx * clamp((burnRatio - 1.3) / 1.2, 0, 1);
+
+  let resetStep = 0;
+  let resetLabel = '';
+  let pReset = 0;
+  const lastThree = tokenSteps.slice(-3).reverse();
+  const weights = [1.0, 0.7, 0.4];
+  for (let age = 0; age < lastThree.length; age++) {
+    const s = lastThree[age];
+    if (s.cache_miss) {
+      pReset = weights[age];
+      resetStep = s.step_index ?? 0;
+      resetLabel = s.cache_miss_label || '';
+      break;
+    }
+  }
+  pReset *= sCtx;
+
+  const wTotal = 0.38 * pCtx + 0.22 * pEcon + 0.15 * pBurn + 0.12 * pReset + 0.13 * pDepth;
+  const pCtxFloor = cCurr >= effectiveCrit ? 0.82 : 0.72 * pCtx;
+  const pTotal = Math.max(wTotal, pCtxFloor);
+  const score = Math.max(0, Math.round(100 * (1 - clamp(pTotal, 0, 1))));
+
+  let state = 'new';
+  let label = 'Nên tạo mới';
+  if (score >= 55) {
+    state = 'ok';
+    label = 'Tiếp tục';
+  } else if (score >= 25) {
+    state = 'near';
+    label = 'Sắp tới hạn';
+  }
+
+  const why = [];
+  const zoneLbl = getPerfZoneLabel(perfZone);
+  if (cCurr >= effectiveCrit) {
+    why.push(`Ngữ cảnh ${fmtNum(cCurr)}/${fmtNum(contextWindow)} (${ctxWindowPct.toFixed(0)}%, ${zoneLbl} ≥ ${fmtNum(effectiveCrit)})`);
+  } else if (cCurr >= effectiveWarn) {
+    why.push(`Ngữ cảnh ${fmtNum(cCurr)}/${fmtNum(contextWindow)} (${ctxWindowPct.toFixed(0)}%, ${zoneLbl} ≥ ${fmtNum(effectiveWarn)})`);
+  } else {
+    why.push(`Ngữ cảnh ${fmtNum(cCurr)}/${fmtNum(contextWindow)} (${ctxWindowPct.toFixed(0)}%, ${zoneLbl})`);
+  }
+
+  if (deltaU >= 25_000 || (cCurr > 40_000 && recentCachePct < 65)) {
+    why.push(`cache gần đây thấp (${recentCachePct.toFixed(0)}%, nạp mới ~${fmtNum(deltaU)} tok/bước)`);
+  } else if (recentCachePct >= 90 && deltaU <= 6_000) {
+    why.push(`cache rất tốt (${recentCachePct.toFixed(0)}%, chỉ +${fmtNum(deltaU)} tok mới/bước)`);
+  } else {
+    why.push(`cache gần đây ${recentCachePct.toFixed(0)}% (+${fmtNum(deltaU)} tok mới/bước)`);
+  }
+
+  if (pReset > 0) {
+    why.push(resetLabel ? `vừa mất cache ở bước #${resetStep} (${resetLabel})` : `vừa mất cache ở bước #${resetStep}`);
+  }
+  why.push(`biên ${fmtNum(marginalTokens)} tok/bước vs TB ${fmtNum(meanTokens)} tok/bước (x${ratio.toFixed(1)})`);
+
+  return {
+    state,
+    label,
+    score,
+    perf_zone: perfZone,
+    perf_advice: perfAdvice,
+    base_context: baseContext,
+    current_context: cCurr,
+    session_growth: sessionGrowth,
+    context_window: contextWindow,
+    ctx_window_pct: ctxWindowPct,
+    ctx_pct: Math.round(ctxPct * 1000) / 10,
+    marginal_tokens: Math.round(marginalTokens),
+    mean_tokens: Math.round(meanTokens),
+    recent_cache_pct: Math.round(recentCachePct * 10) / 10,
+    delta_uncached: Math.round(deltaU),
+    reason: `${why.join('; ')}.`,
+  };
+}
+
+function analyzeTokenTrend(tokenSteps) {
+  const toks = tokenSteps.map((s) => Number(s.total_tokens) || 0);
+  const n = toks.length;
+  if (n === 0) {
+    return {
+      min_tokens: 0,
+      max_tokens: 0,
+      range_tokens: 0,
+      mean_tokens: 0,
+      std_tokens: 0,
+      cv_pct: 0,
+      volatility_label: 'Chưa có dữ liệu',
+      slope_per_step: 0,
+      slope_per_10: 0,
+      first_half_avg: 0,
+      second_half_avg: 0,
+      half_change_pct: 0,
+      trend_state: 'flat',
+      trend_label: 'Chưa đủ bước',
+      summary: 'Chưa có bước gọi model nào.',
+    };
+  }
+
+  const minT = Math.min(...toks);
+  const maxT = Math.max(...toks);
+  const rangeT = maxT - minT;
+  const meanT = toks.reduce((a, b) => a + b, 0) / n;
+  const varT = toks.reduce((a, c) => a + (c - meanT) ** 2, 0) / n;
+  const stdT = Math.sqrt(varT);
+  const cvPct = meanT > 1e-6 ? Math.round((stdT / meanT) * 1000) / 10 : 0;
+
+  let volLabel = 'Dao động mạnh';
+  if (n < 3) volLabel = 'Chưa đủ bước';
+  else if (cvPct < 35) volLabel = 'Ổn định';
+  else if (cvPct < 75) volLabel = 'Dao động vừa';
+
+  let slope = 0;
+  if (n >= 2) {
+    const xMean = (n - 1) / 2;
+    let num = 0;
+    let den = 0;
+    for (let i = 0; i < n; i++) {
+      num += (i - xMean) * (toks[i] - meanT);
+      den += (i - xMean) ** 2;
+    }
+    slope = den > 0 ? num / den : 0;
+  }
+
+  const mid = Math.max(1, Math.floor(n / 2));
+  const firstSlice = toks.slice(0, mid);
+  const secondSlice = toks.slice(mid);
+  const firstAvg = firstSlice.reduce((a, b) => a + b, 0) / firstSlice.length;
+  const secondAvg = (secondSlice.length ? secondSlice : toks).reduce((a, b) => a + b, 0) / (secondSlice.length || n);
+  const halfChangePct = firstAvg > 1e-6 ? Math.round(((secondAvg - firstAvg) / firstAvg) * 1000) / 10 : 0;
+
+  let trendState = 'flat';
+  let trendLabel = 'Đi ngang';
+  if (n < 4) {
+    trendLabel = 'Chưa đủ bước';
+  } else if (halfChangePct >= 25 && slope > 0) {
+    trendState = 'up_fast';
+    trendLabel = 'Tăng nhanh';
+  } else if (halfChangePct >= 10 && slope > 0) {
+    trendState = 'up';
+    trendLabel = 'Tăng nhẹ';
+  } else if (halfChangePct <= -15 && slope < 0) {
+    trendState = 'down';
+    trendLabel = 'Đang giảm';
+  }
+
+  const sign = slope >= 0 ? '+' : '-';
+  const pctSign = halfChangePct >= 0 ? '+' : '';
+  const summary =
+    `Nửa sau so với nửa đầu ${pctSign}${halfChangePct.toFixed(0)}% ` +
+    `(tốc độ ${sign}${fmtNum(Math.abs(slope))} tok/bước); ` +
+    `${volLabel.toLowerCase()} (${fmtNum(minT)}–${fmtNum(maxT)} tok).`;
+
+  return {
+    min_tokens: minT,
+    max_tokens: maxT,
+    range_tokens: rangeT,
+    mean_tokens: Math.round(meanT),
+    std_tokens: Math.round(stdT),
+    cv_pct: cvPct,
+    volatility_label: volLabel,
+    slope_per_step: Math.round(slope),
+    slope_per_10: Math.round(slope * 10),
+    first_half_avg: Math.round(firstAvg),
+    second_half_avg: Math.round(secondAvg),
+    half_change_pct: halfChangePct,
+    trend_state: trendState,
+    trend_label: trendLabel,
+    summary,
+  };
+}
+
+export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFIG) {
+  const cfg = normalizeConfig(config);
+  const lines = String(rawText ?? '').split(/\r?\n/);
+
+  let title = '';
+  let lastPrompt = '';
+  let userTurnCount = 0;
+  let toolCallCount = 0;
+  let errorCount = 0;
+  let firstTs = 0;
+  let lastTs = 0;
+  let lastTokenTs = 0;
+  let lastModel = '';
+  let prevMs = null;
+  let prevCtx = 0;
+
+  let totalUncachedIn = 0;
+  let totalCachedIn = 0;
+  let totalOut = 0;
+  let peakCtx = 0;
+  let cumTokens = 0;
+  let prevContextStep = null;
+  let modelSwitchCount = 0;
+  let tokensReloadedByMiss = 0;
+
+  const modelsMap = new Map();
+  const toolsMap = new Map();
+  const turnsMap = new Map();
+  const steps = [];
+  const tokenSteps = [];
+  const modelSteps = [];
+  const cacheMissEvents = [];
+
+  for (let lineNo = 0; lineNo < lines.length; lineNo++) {
+    const rawLine = lines[lineNo].trim();
+    if (!rawLine) continue;
+
+    let step;
+    try {
+      step = JSON.parse(rawLine);
+    } catch {
+      continue;
+    }
+    if (!step || typeof step !== 'object' || Array.isArray(step)) continue;
+
+    const stepIdx = Number.isInteger(step.step_index) ? step.step_index : lineNo;
+    const stepType = String(step.type || '');
+    const statusStr = String(step.status || 'DONE').toUpperCase();
+    const errRaw = step.error;
+    const errText =
+      typeof errRaw === 'string'
+        ? errRaw
+        : errRaw && typeof errRaw === 'object' && Object.keys(errRaw).length > 0
+          ? JSON.stringify(errRaw)
+          : '';
+
+    if (statusStr === 'ERROR' || errText) errorCount += 1;
+
+    const rawModel = String(step.model || '').trim();
+    if (rawModel) lastModel = rawModel;
+    const modelUsed = rawModel || lastModel || 'unknown';
+
+    const stepMs = parseIsoMs(step.created_at);
+    const tsSec = stepMs !== null ? Math.floor(stepMs / 1000) : 0;
+    if (tsSec > 0) {
+      if (firstTs === 0 || tsSec < firstTs) firstTs = tsSec;
+      if (tsSec > lastTs) lastTs = tsSec;
+    }
+
+    let durationMs = 0;
+    if (stepMs !== null && prevMs !== null) {
+      const diff = Math.trunc(stepMs - prevMs);
+      if (diff > 0 && diff <= 600_000) durationMs = diff;
+    }
+    if (stepMs !== null) prevMs = stepMs;
+
+    const toolDetails = extractToolDetails(step.tool_calls);
+    if (toolDetails.length > 0) {
+      toolCallCount += toolDetails.length;
+      for (const td of toolDetails) {
+        toolsMap.set(td.name, (toolsMap.get(td.name) || 0) + 1);
+      }
+    }
+
+    let preview = '';
+    if (stepType === 'USER_INPUT') {
+      userTurnCount += 1;
+      const promptText = extractUserRequest(step.content);
+      if (promptText) {
+        if (!title) title = truncate(promptText, 120);
+        lastPrompt = promptText;
+      }
+      turnsMap.set(userTurnCount, {
+        turn_index: userTurnCount,
+        step_index: stepIdx,
+        timestamp: tsSec,
+        text: truncate(promptText, 200),
+        step_count: 0,
+        input_tokens: 0,
+        uncached_input_tokens: 0,
+        cached_tokens: 0,
+        output_tokens: 0,
+        total_tokens: 0,
+        tool_calls: 0,
+      });
+      preview = truncate(promptText, 160);
+    } else if (step.content !== null && step.content !== undefined) {
+      const rawPreview = typeof step.content === 'string' ? step.content : JSON.stringify(step.content);
+      preview = truncate(collapseWs(rawPreview), 160);
+    }
+
+    const uncachedIn = safeNonNegInt(step.input_tokens);
+    const cachedIn = safeNonNegInt(step.cache_read_tokens);
+    const outTok = safeNonNegInt(step.output_tokens);
+    const totalIn = uncachedIn + cachedIn;
+    const totalTok = totalIn + outTok;
+
+    let deltaCtx = 0;
+    if (totalIn > 0) {
+      deltaCtx = prevCtx > 0 ? totalIn - prevCtx : totalIn;
+      prevCtx = totalIn;
+      if (totalIn > peakCtx) peakCtx = totalIn;
+    }
+
+    cumTokens += totalTok;
+
+    if (totalTok > 0) {
+      if (tsSec > lastTokenTs) lastTokenTs = tsSec;
+      totalUncachedIn += uncachedIn;
+      totalCachedIn += cachedIn;
+      totalOut += outTok;
+    }
+
+    const isModelStep = totalTok > 0 || stepType === 'PLANNER_RESPONSE';
+    if (isModelStep) {
+      let m = modelsMap.get(modelUsed);
+      if (!m) {
+        m = {
+          model: modelUsed,
+          context_window: resolveContextWindow(modelUsed, cfg.contextWindows),
+          steps: 0,
+          input_tokens: 0,
+          uncached_input_tokens: 0,
+          cached_tokens: 0,
+          output_tokens: 0,
+          total_tokens: 0,
+          unmetered_steps: 0,
+        };
+        modelsMap.set(modelUsed, m);
+      }
+      m.steps += 1;
+      if (totalTok > 0) {
+        m.input_tokens += totalIn;
+        m.uncached_input_tokens += uncachedIn;
+        m.cached_tokens += cachedIn;
+        m.output_tokens += outTok;
+        m.total_tokens += totalTok;
+      } else {
+        m.unmetered_steps += 1;
+      }
+
+      const turn = turnsMap.get(userTurnCount);
+      if (turn) {
+        turn.step_count += 1;
+        turn.tool_calls += toolDetails.length;
+        if (totalTok > 0) {
+          turn.input_tokens += totalIn;
+          turn.uncached_input_tokens += uncachedIn;
+          turn.cached_tokens += cachedIn;
+          turn.output_tokens += outTok;
+          turn.total_tokens += totalTok;
+        }
+      }
+    }
+
+    let idleGapSeconds = 0;
+    let modelSwitched = false;
+    let prevModelName = '';
+    let cacheMiss = false;
+    let cacheMissCause = '';
+    let cacheMissLabel = '';
+
+    if (totalIn > 0) {
+      if (prevContextStep) {
+        if (tsSec > 0 && prevContextStep.timestamp > 0 && tsSec > prevContextStep.timestamp) {
+          idleGapSeconds = tsSec - prevContextStep.timestamp;
+        }
+        if (
+          prevContextStep.model &&
+          modelUsed &&
+          prevContextStep.model !== 'unknown' &&
+          modelUsed !== 'unknown' &&
+          prevContextStep.model !== modelUsed
+        ) {
+          modelSwitched = true;
+          prevModelName = prevContextStep.model;
+          modelSwitchCount += 1;
+        }
+        if (totalIn > 30_000 && cachedIn < 0.2 * totalIn) {
+          cacheMiss = true;
+          if (modelSwitched) {
+            cacheMissCause = 'model_switch';
+            cacheMissLabel = `Đổi model (${prevModelName} → ${modelUsed})`;
+          } else if (totalIn < prevContextStep.input_tokens * 0.65) {
+            cacheMissCause = 'context_reset';
+            cacheMissLabel = 'Sau /compact hoặc cắt ngữ cảnh';
+          } else if (idleGapSeconds >= 300) {
+            cacheMissCause = 'idle_timeout';
+            cacheMissLabel = `Nghỉ ${fmtIdleDuration(idleGapSeconds)} (hết TTL)`;
+          } else {
+            cacheMissCause = 'prefix_changed';
+            cacheMissLabel = 'Đổi prefix / tool / MCP';
+          }
+          tokensReloadedByMiss += uncachedIn;
+          cacheMissEvents.push({
+            step_index: stepIdx,
+            turn_index: userTurnCount,
+            cause: cacheMissCause,
+            label: cacheMissLabel,
+            reloaded_tokens: uncachedIn,
+            input_tokens: totalIn,
+            cache_hit_rate: Math.round((cachedIn / totalIn) * 1000) / 10,
+            idle_gap_seconds: idleGapSeconds,
+            from_model: prevModelName,
+            to_model: modelUsed,
+          });
+        }
+      }
+      prevContextStep = {
+        step_index: stepIdx,
+        timestamp: tsSec,
+        model: modelUsed,
+        input_tokens: totalIn,
+      };
+    }
+
+    const stepObj = {
+      step_index: stepIdx,
+      turn_index: userTurnCount,
+      timestamp: tsSec,
+      type: stepType,
+      status: statusStr,
+      model: modelUsed,
+      has_usage: totalTok > 0,
+      input_tokens: totalIn,
+      uncached_input_tokens: uncachedIn,
+      cached_tokens: cachedIn,
+      output_tokens: outTok,
+      total_tokens: totalTok,
+      delta_context: deltaCtx,
+      cache_hit_rate: totalIn > 0 ? Math.round((cachedIn / totalIn) * 1000) / 10 : 0,
+      duration_ms: durationMs,
+      idle_gap_seconds: idleGapSeconds,
+      model_switched: modelSwitched,
+      prev_model: prevModelName,
+      cache_miss: cacheMiss,
+      cache_miss_cause: cacheMissCause,
+      cache_miss_label: cacheMissLabel,
+      cum_tokens: cumTokens,
+      tool_details: toolDetails,
+      preview,
+      error: errText ? truncate(errText, 240) : '',
+    };
+
+    steps.push(stepObj);
+    if (totalTok > 0) tokenSteps.push(stepObj);
+    if (isModelStep) modelSteps.push(stepObj);
+  }
+
+  const totalInAll = totalUncachedIn + totalCachedIn;
+  const totalAll = totalInAll + totalOut;
+  const cacheHitPct = totalInAll > 0 ? Math.round((totalCachedIn / totalInAll) * 1000) / 10 : 0;
+
+  const modelsList = Array.from(modelsMap.values()).sort(
+    (a, b) => b.total_tokens - a.total_tokens || b.steps - a.steps,
+  );
+  const primaryModel = modelsList.length > 0 ? modelsList[0].model : lastModel || 'unknown';
+  const activeModel = lastModel || primaryModel;
+  const contextWindow = resolveContextWindow(activeModel, cfg.contextWindows);
+  const effectivePerfCrit = Math.min(cfg.perfCrit, Math.round(contextWindow * 0.9));
+  const effectivePerfWarn = Math.min(cfg.perfWarn, effectivePerfCrit);
+
+  const toolsList = Array.from(toolsMap.entries())
+    .map(([name, count]) => ({ name, count }))
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  const turnsList = Array.from(turnsMap.keys())
+    .sort((a, b) => a - b)
+    .map((k) => turnsMap.get(k));
+
+  const optimum = analyzeOptimum(
+    tokenSteps,
+    peakCtx,
+    cacheHitPct,
+    userTurnCount,
+    contextWindow,
+    effectivePerfWarn,
+    effectivePerfCrit,
+  );
+  const tokenTrend = analyzeTokenTrend(tokenSteps);
+
+  return {
+    ok: true,
+    default_lang: cfg.defaultLang,
+    session_id: sessionId,
+    title: title || `Session ${String(sessionId).slice(0, 8)}`,
+    last_prompt: truncate(lastPrompt, 160),
+    primary_model: primaryModel,
+    last_model: activeModel,
+    context_window: contextWindow,
+    ctx_window_pct: optimum.ctx_window_pct,
+    perf_warn: effectivePerfWarn,
+    perf_crit: effectivePerfCrit,
+    config_perf_warn: cfg.perfWarn,
+    config_perf_crit: cfg.perfCrit,
+    perf_zone: optimum.perf_zone,
+    first_timestamp: firstTs,
+    last_timestamp: lastTs,
+    last_step_timestamp: lastTokenTs || lastTs,
+    duration_seconds: firstTs && lastTs ? Math.max(0, lastTs - firstTs) : 0,
+    user_turn_count: userTurnCount,
+    token_step_count: tokenSteps.length,
+    model_step_count: modelSteps.length,
+    total_step_count: steps.length,
+    tool_call_count: toolCallCount,
+    error_count: errorCount,
+    cache_miss_count: cacheMissEvents.length,
+    tokens_reloaded_by_miss: tokensReloadedByMiss,
+    model_switch_count: modelSwitchCount,
+    cache_miss_events: cacheMissEvents,
+    totals: {
+      input_tokens: totalInAll,
+      uncached_input_tokens: totalUncachedIn,
+      cached_tokens: totalCachedIn,
+      output_tokens: totalOut,
+      total_tokens: totalAll,
+      tokens_saved_by_cache: totalCachedIn,
+      cache_hit_pct: cacheHitPct,
+      cache_miss_count: cacheMissEvents.length,
+      tokens_reloaded_by_miss: tokensReloadedByMiss,
+      model_switch_count: modelSwitchCount,
+      base_context: optimum.base_context,
+      current_context: optimum.current_context,
+      session_growth: optimum.session_growth,
+      peak_context: peakCtx,
+      context_window: contextWindow,
+      ctx_window_pct: optimum.ctx_window_pct,
+      perf_warn: effectivePerfWarn,
+      perf_crit: effectivePerfCrit,
+      perf_zone: optimum.perf_zone,
+      tokens_per_turn: userTurnCount > 0 ? Math.round(totalAll / userTurnCount) : totalAll,
+    },
+    optimum,
+    token_trend: tokenTrend,
+    models: modelsList,
+    tools: toolsList,
+    turns: turnsList,
+    steps: modelSteps,
+  };
+}
+
+export async function analyzeTranscriptFile(transcriptPath, sessionId, config = DEFAULT_CONFIG) {
+  if (!isValidConversationId(sessionId)) {
+    return { ok: false, error: 'no-conversation' };
+  }
+  const cleanId = sessionId.trim();
+  try {
+    const fileStat = await stat(transcriptPath);
+    if (!fileStat.isFile() || fileStat.size === 0) {
+      return { ok: false, error: 'no-transcript', session_id: cleanId };
+    }
+    const raw = await readFile(transcriptPath, 'utf8');
+    return analyzeTranscriptText(raw, cleanId, config);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return { ok: false, error: 'no-transcript', session_id: cleanId };
+    }
+    return {
+      ok: false,
+      error: 'read-failed',
+      message: `Không đọc được tệp nhật ký (${err?.code || 'IO_ERROR'}).`,
+    };
+  }
+}
+
+export function clampHistoryLimit(rawLimit, defaultLimit = 8, maxLimit = 10) {
+  const n = Number(rawLimit);
+  if (!Number.isFinite(n) || n < 1) return defaultLimit;
+  return Math.min(maxLimit, Math.max(1, Math.trunc(n)));
+}
+
+export function summarizeSessionHistory(items, currentSessionId = '') {
+  const cleanCurrent = isValidConversationId(currentSessionId) ? currentSessionId.trim().toLowerCase() : '';
+  const sessions = (Array.isArray(items) ? items : []).map((item) => {
+    const sid = String(item?.session_id || '').trim();
+    return {
+      ...item,
+      is_current: Boolean(cleanCurrent && sid.toLowerCase() === cleanCurrent),
+    };
+  });
+
+  const metered = sessions.filter((s) => Number(s.base_context) > 0 && Number(s.peak_context) > 0);
+  const avgBase =
+    metered.length > 0
+      ? Math.round(metered.reduce((sum, s) => sum + Number(s.base_context), 0) / metered.length)
+      : 0;
+  const avgPeak =
+    metered.length > 0
+      ? Math.round(metered.reduce((sum, s) => sum + Number(s.peak_context), 0) / metered.length)
+      : 0;
+
+  const currentMetered = metered.find((s) => s.is_current) || null;
+  const prevMetered = metered.filter((s) => !s.is_current);
+  const prevAvgBase =
+    prevMetered.length > 0
+      ? Math.round(prevMetered.reduce((sum, s) => sum + Number(s.base_context), 0) / prevMetered.length)
+      : null;
+  const baseDeltaPct =
+    currentMetered && prevAvgBase !== null && prevAvgBase > 0
+      ? Math.round(((Number(currentMetered.base_context) - prevAvgBase) / prevAvgBase) * 1000) / 10
+      : null;
+
+  return {
+    sessions,
+    summary: {
+      count: sessions.length,
+      metered_count: metered.length,
+      avg_base_context: avgBase,
+      avg_peak_context: avgPeak,
+      prev_count: prevMetered.length,
+      prev_avg_base_context: prevAvgBase,
+      base_delta_pct: baseDeltaPct,
+    },
+  };
+}
+
+export async function scanRecentSessions(
+  brainSources,
+  { limit = 8, currentSessionId = '', config = DEFAULT_CONFIG, readReport = null, getCachedTitle = null } = {},
+) {
+  const safeLimit = clampHistoryLimit(limit, 8, 10);
+  const candidatesMap = new Map();
+
+  for (const src of Array.isArray(brainSources) ? brainSources : []) {
+    if (!src || typeof src.dir !== 'string' || !src.dir) continue;
+    let entries;
+    try {
+      entries = await readdir(src.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const entry of entries) {
+      if (!entry || entry.isSymbolicLink() || !entry.isDirectory()) continue;
+      if (!isValidConversationId(entry.name)) continue;
+
+      const cleanId = entry.name.trim();
+      const normKey = cleanId.toLowerCase();
+      const transcriptPath = join(src.dir, cleanId, '.system_generated', 'logs', 'transcript.jsonl');
+      let st;
+      try {
+        st = await lstat(transcriptPath);
+      } catch {
+        continue;
+      }
+      if (!st.isFile() || st.isSymbolicLink() || st.size === 0) continue;
+
+      const existing = candidatesMap.get(normKey);
+      if (!existing || st.mtimeMs > existing.mtime_ms) {
+        candidatesMap.set(normKey, {
+          session_id: cleanId,
+          source: src.name || 'antigravity',
+          path: transcriptPath,
+          mtime_ms: st.mtimeMs,
+          size: st.size,
+        });
+      }
+    }
+  }
+
+  const sorted = Array.from(candidatesMap.values()).sort(
+    (a, b) => b.mtime_ms - a.mtime_ms || a.session_id.localeCompare(b.session_id),
+  );
+
+  const items = [];
+  const maxAttempts = Math.min(sorted.length, safeLimit * 4);
+  for (let i = 0; i < maxAttempts && items.length < safeLimit; i++) {
+    const cand = sorted[i];
+    let report;
+    try {
+      report =
+        typeof readReport === 'function'
+          ? await readReport(cand)
+          : await analyzeTranscriptFile(cand.path, cand.session_id, config);
+    } catch {
+      continue;
+    }
+    if (!report || !report.ok) continue;
+    if (Number(report.user_turn_count || 0) < 1) continue;
+
+    const cachedTitle = typeof getCachedTitle === 'function' ? getCachedTitle(cand.session_id) : null;
+    const baseCtx = Number(report.totals?.base_context || 0);
+    const peakCtx = Number(report.totals?.peak_context || 0);
+    const currCtx = Number(report.totals?.current_context || 0);
+    const perfWarn = Number(report.perf_warn || DEFAULT_CONFIG.perfWarn);
+    const perfCrit = Number(report.perf_crit || DEFAULT_CONFIG.perfCrit);
+
+    items.push({
+      session_id: cand.session_id,
+      title: cachedTitle || report.title || `Session ${cand.session_id.slice(0, 8)}`,
+      title_source: cachedTitle ? 'api' : report.title_source || 'transcript',
+      transcript_source: cand.source,
+      mtime_ms: cand.mtime_ms,
+      model: report.last_model || report.primary_model || 'unknown',
+      base_context: baseCtx,
+      peak_context: peakCtx,
+      current_context: currCtx,
+      cache_hit_pct: Number(report.totals?.cache_hit_pct || 0),
+      cache_miss_count: Number(report.cache_miss_count || 0),
+      perf_warn: perfWarn,
+      perf_crit: perfCrit,
+      perf_zone: computePerfZone(peakCtx, perfWarn, perfCrit),
+      user_turn_count: Number(report.user_turn_count || 0),
+      token_step_count: Number(report.token_step_count || 0),
+    });
+  }
+
+  const { sessions, summary } = summarizeSessionHistory(items, currentSessionId);
+  return {
+    ok: true,
+    limit: safeLimit,
+    sessions,
+    summary,
+  };
+}

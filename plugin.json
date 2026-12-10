@@ -1,0 +1,12 @@
+{
+  "name": "session-pulse",
+  "displayName": "Session Pulse",
+  "version": "3.0.0",
+  "logo": "assets/logo.svg",
+  "description": "Live pure-token, cache hit rate, base context vs growth, and session health monitor (Side Panel + /session-health skill) for Antigravity.",
+  "suggestedPrompts": [
+    "Open the Session Pulse side panel for this conversation",
+    "/session-health",
+    "Should I compact or start a new session?"
+  ]
+}

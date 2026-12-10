@@ -1,0 +1,3163 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Session Pulse — Pure Token Monitor</title>
+  <script src="/preload.js"></script>
+  <style>
+    :root {
+      --fallback-bg: #ffffff;
+      --fallback-card: #f8fafc;
+      --fallback-surface: #f1f5f9;
+      --fallback-border: #cbd5e1;
+      --fallback-fg: #0f172a;
+      --fallback-dim: #475569;
+      --accent: #1d4ed8;
+      --accent-btn: #1d4ed8;
+      --accent-btn-fg: #ffffff;
+      --accent-soft: rgba(29, 78, 216, 0.11);
+      --ok: #15803d;
+      --ok-btn: #15803d;
+      --ok-btn-fg: #ffffff;
+      --ok-bg: #dcfce7;
+      --warn: #92400e;
+      --warn-bg: #fef3c7;
+      --err: #b91c1c;
+      --err-bg: #fee2e2;
+      --tok-cache: #0d9488;
+      --tok-new: #d97706;
+      --tok-out: #2563eb;
+      --line-ctx: #334155;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --fallback-bg: #0f172a;
+        --fallback-card: #1e293b;
+        --fallback-surface: #0b1220;
+        --fallback-border: #475569;
+        --fallback-fg: #f8fafc;
+        --fallback-dim: #cbd5e1;
+        --accent: #93c5fd;
+        --accent-btn: #1d4ed8;
+        --accent-btn-fg: #ffffff;
+        --accent-soft: rgba(147, 197, 253, 0.16);
+        --ok: #4ade80;
+        --ok-btn: #15803d;
+        --ok-btn-fg: #ffffff;
+        --ok-bg: rgba(74, 222, 128, 0.16);
+        --warn: #fcd34d;
+        --warn-bg: rgba(251, 191, 36, 0.16);
+        --err: #fca5a5;
+        --err-bg: rgba(248, 113, 113, 0.16);
+        --tok-cache: #2dd4bf;
+        --tok-new: #fbbf24;
+        --tok-out: #60a5fa;
+        --line-ctx: #e2e8f0;
+      }
+    }
+    html[data-pulse-tone="light"],
+    html[data-theme="light"]:not([data-pulse-tone]),
+    html:has(> body.vscode-light):not([data-pulse-tone]) {
+      --fallback-bg: #ffffff;
+      --fallback-card: #f8fafc;
+      --fallback-surface: #f1f5f9;
+      --fallback-border: #cbd5e1;
+      --fallback-fg: #0f172a;
+      --fallback-dim: #475569;
+      --accent: #1d4ed8;
+      --accent-btn: #1d4ed8;
+      --accent-btn-fg: #ffffff;
+      --accent-soft: rgba(29, 78, 216, 0.11);
+      --ok: #15803d;
+      --ok-btn: #15803d;
+      --ok-btn-fg: #ffffff;
+      --ok-bg: #dcfce7;
+      --warn: #92400e;
+      --warn-bg: #fef3c7;
+      --err: #b91c1c;
+      --err-bg: #fee2e2;
+      --tok-cache: #0d9488;
+      --tok-new: #d97706;
+      --tok-out: #2563eb;
+      --line-ctx: #334155;
+    }
+    html[data-pulse-tone="dark"],
+    html[data-theme="dark"]:not([data-pulse-tone]),
+    html:has(> body.vscode-dark):not([data-pulse-tone]),
+    html:has(> body.vscode-high-contrast):not([data-pulse-tone]) {
+      --fallback-bg: #0f172a;
+      --fallback-card: #1e293b;
+      --fallback-surface: #0b1220;
+      --fallback-border: #475569;
+      --fallback-fg: #f8fafc;
+      --fallback-dim: #cbd5e1;
+      --accent: #93c5fd;
+      --accent-btn: #1d4ed8;
+      --accent-btn-fg: #ffffff;
+      --accent-soft: rgba(147, 197, 253, 0.16);
+      --ok: #4ade80;
+      --ok-btn: #15803d;
+      --ok-btn-fg: #ffffff;
+      --ok-bg: rgba(74, 222, 128, 0.16);
+      --warn: #fcd34d;
+      --warn-bg: rgba(251, 191, 36, 0.16);
+      --err: #fca5a5;
+      --err-bg: rgba(248, 113, 113, 0.16);
+      --tok-cache: #2dd4bf;
+      --tok-new: #fbbf24;
+      --tok-out: #60a5fa;
+      --line-ctx: #e2e8f0;
+    }
+    body {
+      --bg: var(--vscode-sideBar-background, var(--vscode-editor-background, var(--fallback-bg)));
+      --card: var(--vscode-editorWidget-background, var(--fallback-card));
+      --surface: var(--vscode-input-background, var(--fallback-surface));
+      --border: var(--vscode-panel-border, var(--vscode-widget-border, var(--fallback-border)));
+      --fg: var(--vscode-foreground, var(--vscode-editor-foreground, var(--fallback-fg)));
+      --dim: var(--fallback-dim);
+      margin: 0;
+      padding: 12px;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      overflow-x: hidden;
+    }
+    html[data-pulse-force="1"] body {
+      --bg: var(--fallback-bg);
+      --card: var(--fallback-card);
+      --surface: var(--fallback-surface);
+      --border: var(--fallback-border);
+      --fg: var(--fallback-fg);
+      --dim: var(--fallback-dim);
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px 8px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .pulse-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--ok);
+      flex-shrink: 0;
+    }
+    .pulse-dot.yellow { background: var(--warn); }
+    .pulse-dot.red { background: var(--err); }
+    .brand-title {
+      font-weight: 700;
+      font-size: 14.5px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      flex-shrink: 0;
+      max-width: 100%;
+    }
+    .view-switch {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      padding: 2px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      flex-shrink: 0;
+    }
+    .view-switch .seg-btn {
+      padding: 3px 9px;
+      font-size: 12px;
+      border-radius: 5px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--dim);
+      line-height: 1.25;
+    }
+    .view-switch .seg-btn.active {
+      background: var(--card);
+      color: var(--accent);
+      border-color: var(--accent);
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--dim);
+      white-space: nowrap;
+    }
+    .model-pill {
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      display: inline-block;
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 12px;
+    }
+    .pill.green { color: var(--ok); background: var(--ok-bg); border-color: transparent; }
+    .pill.yellow { color: var(--warn); background: var(--warn-bg); border-color: transparent; }
+    .pill.red { color: var(--err); background: var(--err-bg); border-color: transparent; }
+    button {
+      cursor: pointer;
+      padding: 6px 11px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--fg);
+      font-size: 13px;
+      font-weight: 600;
+      transition: border-color 0.15s ease, background 0.15s ease, filter 0.15s ease, color 0.15s ease;
+    }
+    button:not(:disabled):hover { border-color: var(--accent); }
+    button.primary {
+      background: var(--accent-btn);
+      border-color: var(--accent-btn);
+      color: var(--accent-btn-fg);
+      font-size: 13.5px;
+    }
+    button.primary:not(:disabled):hover { filter: brightness(1.08); }
+    button.primary.copied {
+      background: var(--ok-btn);
+      border-color: var(--ok-btn);
+      color: var(--ok-btn-fg);
+    }
+    .refresh-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      min-width: 104px;
+      line-height: 1.2;
+      white-space: nowrap;
+    }
+    .refresh-icon {
+      flex-shrink: 0;
+    }
+    @keyframes pulseSpin {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+    .refresh-btn.is-loading .refresh-icon {
+      animation: pulseSpin 0.65s linear infinite;
+    }
+    .refresh-btn.refreshed {
+      color: var(--ok);
+      border-color: var(--ok);
+      background: var(--ok-bg);
+    }
+    .refresh-btn.refresh-err {
+      color: var(--err);
+      border-color: var(--err);
+      background: var(--err-bg);
+    }
+    .card {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--card);
+      padding: 13px;
+      margin-bottom: 10px;
+    }
+    .session-sub {
+      font-size: 13px;
+      color: var(--dim);
+      margin-bottom: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: nowrap;
+    }
+    .session-name {
+      font-weight: 600;
+      color: var(--fg);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1 1 auto;
+      min-width: 0;
+    }
+    .session-id {
+      font-size: 12.5px;
+      color: var(--dim);
+      flex-shrink: 0;
+    }
+    .hero {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: nowrap;
+      margin-bottom: 10px;
+    }
+    .ring-wrap {
+      position: relative;
+      width: 84px;
+      height: 84px;
+      flex-shrink: 0;
+    }
+    .ring-wrap svg {
+      width: 84px;
+      height: 84px;
+      transform: rotate(-90deg);
+      display: block;
+    }
+    .ring-track {
+      fill: none;
+      stroke: var(--border);
+      stroke-width: 7;
+    }
+    .ring-fill {
+      fill: none;
+      stroke: var(--ok);
+      stroke-width: 7;
+      stroke-linecap: round;
+      transition: stroke-dashoffset 0.35s ease, stroke 0.2s ease;
+    }
+    .ring-fill.yellow { stroke: var(--warn); }
+    .ring-fill.red { stroke: var(--err); }
+    .ring-label {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      font-family: ui-monospace, Consolas, monospace;
+      font-weight: 700;
+      font-size: 15.5px;
+      line-height: 1.15;
+    }
+    .ring-sub {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--dim);
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    .hero-info {
+      flex: 1 1 0;
+      min-width: 0;
+    }
+    .hero-action {
+      margin-left: auto;
+      flex-shrink: 0;
+    }
+    .copy-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 8px 14px;
+      border-radius: 8px;
+      white-space: nowrap;
+    }
+    .hero-badges {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+      margin-bottom: 5px;
+    }
+    .hero-badges .pill {
+      font-size: 11.5px;
+      padding: 2px 7px;
+    }
+    .ctx-headline {
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 17px;
+      font-weight: 700;
+      margin-bottom: 4px;
+    }
+    .ctx-split {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 10px;
+      font-size: 12.5px;
+      color: var(--dim);
+    }
+    .ctx-split strong {
+      color: var(--fg);
+      font-family: ui-monospace, Consolas, monospace;
+    }
+    .copy-feedback {
+      font-size: 12.5px;
+      color: var(--warn);
+      font-weight: 600;
+      margin-bottom: 8px;
+    }
+    .copy-fallback {
+      width: 100%;
+      min-height: 64px;
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 12.5px;
+      background: var(--surface);
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px;
+      margin-bottom: 8px;
+    }
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .metric-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+    .metric-k {
+      font-size: 12.5px;
+      color: var(--dim);
+      margin-bottom: 2px;
+    }
+    .metric-v {
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 14.5px;
+      font-weight: 700;
+    }
+    .metric-note {
+      font-size: 12.5px;
+      color: var(--dim);
+      margin-top: 2px;
+    }
+    .advice-box {
+      border-left: 3px solid var(--ok);
+      background: var(--surface);
+      border-radius: 0 8px 8px 0;
+      padding: 10px 12px;
+      font-size: 13.5px;
+    }
+    .advice-box.yellow { border-left-color: var(--warn); }
+    .advice-box.red { border-left-color: var(--err); background: var(--err-bg); }
+    .advice-main { font-weight: 600; margin-bottom: 7px; }
+    .diag-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+      margin-bottom: 6px;
+    }
+    .diag-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 12.5px;
+      font-weight: 600;
+      font-family: ui-monospace, Consolas, monospace;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--fg);
+    }
+    .diag-chip.green { color: var(--ok); background: var(--ok-bg); border-color: transparent; }
+    .diag-chip.yellow { color: var(--warn); background: var(--warn-bg); border-color: transparent; }
+    .diag-chip.red { color: var(--err); background: var(--err-bg); border-color: transparent; }
+    .advice-box.red .diag-chip.red { background: var(--card); border-color: var(--err); }
+    .diag-chip.accent { color: var(--accent); background: var(--accent-soft); border-color: transparent; }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+    .dot.green { background: var(--ok); }
+    .dot.yellow { background: var(--warn); }
+    .dot.red { background: var(--err); }
+    .advice-diag { color: var(--dim); font-size: 12.5px; margin-top: 3px; }
+    .idle-hint {
+      margin-top: 6px;
+      padding: 6px 9px;
+      border-radius: 6px;
+      background: var(--warn-bg);
+      color: var(--warn);
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+    #compactIdleHint { margin: 0 0 8px; }
+    .tag.tag-warn {
+      color: var(--warn);
+      background: var(--warn-bg);
+      border-color: transparent;
+      font-weight: 600;
+    }
+    details.accordion {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--card);
+      margin-bottom: 10px;
+      overflow: hidden;
+    }
+    details.accordion summary {
+      cursor: pointer;
+      padding: 11px 13px;
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--fg);
+      user-select: none;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    details.accordion summary::after {
+      content: '+';
+      font-family: ui-monospace, Consolas, monospace;
+      color: var(--dim);
+      font-size: 16px;
+    }
+    details.accordion[open] summary::after { content: '−'; }
+    details.accordion[open] summary {
+      border-bottom: 1px solid var(--border);
+    }
+    .acc-body { padding: 11px 13px; }
+    .toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-size: 12.5px;
+      color: var(--dim);
+      margin-bottom: 6px;
+    }
+    .legend span { display: inline-flex; align-items: center; gap: 5px; }
+    .swatch {
+      width: 9px;
+      height: 9px;
+      border-radius: 2px;
+      display: inline-block;
+    }
+    .chart-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px;
+      margin-bottom: 8px;
+    }
+    .chart-box svg {
+      width: 100%;
+      height: 156px;
+      display: block;
+    }
+    .bar-col { cursor: pointer; }
+    .bar-col:hover rect { opacity: 0.82; }
+    .chart-tip {
+      font-size: 12.5px;
+      color: var(--dim);
+      margin-top: 6px;
+      min-height: 18px;
+      font-family: ui-monospace, Consolas, monospace;
+    }
+    .tabs {
+      display: flex;
+      gap: 6px;
+      margin-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 6px;
+    }
+    .tab-btn {
+      padding: 5px 11px;
+      font-size: 13px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--dim);
+    }
+    .tab-btn.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border-color: var(--accent);
+    }
+    .list-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      max-height: 360px;
+      overflow-y: auto;
+    }
+    .item-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 10px;
+      font-size: 13px;
+      transition: border-color 0.25s ease, box-shadow 0.25s ease;
+    }
+    .item-card.highlight {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--accent-soft);
+    }
+    .item-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 4px;
+      font-weight: 700;
+    }
+    .mono { font-family: ui-monospace, Consolas, monospace; }
+    .item-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 10px;
+      font-size: 12.5px;
+      color: var(--dim);
+      margin-bottom: 4px;
+    }
+    .tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-top: 5px;
+    }
+    .tag {
+      font-size: 12.5px;
+      padding: 2px 7px;
+      border-radius: 4px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      color: var(--dim);
+    }
+    .preview-txt {
+      font-size: 12.5px;
+      color: var(--dim);
+      word-break: break-word;
+    }
+    .err-txt {
+      margin-top: 4px;
+      font-size: 12.5px;
+      color: var(--err);
+      word-break: break-word;
+    }
+    .tool-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .tool-bar-bg {
+      flex: 1;
+      height: 8px;
+      border-radius: 999px;
+      background: var(--border);
+      overflow: hidden;
+    }
+    .tool-bar-fill {
+      height: 100%;
+      background: var(--accent);
+      border-radius: 999px;
+    }
+    .settings-group {
+      padding-bottom: 10px;
+      margin-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    .settings-group:last-child {
+      padding-bottom: 0;
+      margin-bottom: 0;
+      border-bottom: none;
+    }
+    .settings-heading {
+      font-size: 13.5px;
+      font-weight: 700;
+      margin-bottom: 6px;
+      color: var(--fg);
+    }
+    .settings-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .field label {
+      display: block;
+      font-size: 12.5px;
+      color: var(--dim);
+      margin-bottom: 4px;
+    }
+    .field input[type="number"] {
+      width: 100%;
+      padding: 6px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--fg);
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 13px;
+    }
+    .settings-actions {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .seg-group {
+      display: inline-flex;
+      gap: 4px;
+      margin-bottom: 8px;
+      flex-wrap: wrap;
+    }
+    .seg-btn {
+      padding: 5px 11px;
+      font-size: 12.5px;
+    }
+    .seg-btn.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border-color: var(--accent);
+    }
+    .swatch-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+    .preset-dot {
+      width: 24px;
+      height: 24px;
+      border-radius: 999px;
+      padding: 0;
+      border: 2px solid transparent;
+      cursor: pointer;
+    }
+    .preset-dot.active {
+      border-color: var(--fg);
+      box-shadow: 0 0 0 2px var(--bg) inset;
+    }
+    .color-pickers {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+    .color-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12.5px;
+      color: var(--dim);
+    }
+    .color-item input[type="color"] {
+      width: 26px;
+      height: 24px;
+      padding: 0;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      background: transparent;
+      cursor: pointer;
+    }
+    .status-banner { font-weight: 700; font-size: 14px; }
+    .status-banner.warn { color: var(--warn); }
+    .status-banner.err { color: var(--err); }
+    .compact-card {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--card);
+      padding: 10px 12px;
+      margin-bottom: 10px;
+    }
+    .compact-meta-bar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-bottom: 7px;
+    }
+    .compact-meta-bar .pill {
+      font-size: 12px;
+      padding: 2px 8px;
+    }
+    .compact-activity {
+      flex-basis: 100%;
+      font-size: 12px;
+      color: var(--dim);
+      font-variant-numeric: tabular-nums;
+      margin-top: 2px;
+    }
+    .detail-model-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: nowrap;
+      margin-bottom: 8px;
+    }
+    .detail-model-row .model-pill {
+      flex: 0 1 auto;
+      min-width: 0;
+    }
+    .detail-model-row .copy-btn {
+      min-width: auto;
+      padding: 5px 11px;
+      font-size: 12.5px;
+      border-radius: 7px;
+    }
+    .ctx-bar-wrap {
+      margin-bottom: 8px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    .ctx-bar-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 4px 6px;
+      flex-wrap: wrap;
+      margin-bottom: 5px;
+      font-size: 11.5px;
+    }
+    .ctx-bar-stats {
+      font-size: 11.5px;
+      color: var(--dim);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .ctx-bar-track {
+      position: relative;
+      display: flex;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--border);
+      overflow: hidden;
+    }
+    .ctx-bar-seg {
+      height: 100%;
+      transition: width 0.3s ease;
+    }
+    .ctx-bar-seg.base { background: var(--accent); }
+    .ctx-bar-seg.growth { background: var(--tok-new); }
+    .ctx-bar-mark {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 2px;
+      opacity: 0.8;
+      pointer-events: none;
+    }
+    .compact-cols {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .compact-col-left { min-width: 0; }
+    .compact-col-right {
+      border-top: 1px solid var(--border);
+      padding-top: 9px;
+      min-width: 0;
+    }
+    .compact-sec-title {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      color: var(--dim);
+      text-transform: uppercase;
+      margin-bottom: 5px;
+    }
+    .bd-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+      margin-bottom: 0;
+    }
+    .bd-table th {
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      color: var(--dim);
+      text-transform: uppercase;
+      text-align: left;
+      padding: 0 0 5px;
+      border-bottom: 1px solid var(--border);
+    }
+    .bd-table th.num,
+    .bd-table th.pct {
+      text-align: right;
+      padding-left: 10px;
+      white-space: nowrap;
+    }
+    .bd-table td {
+      padding: 4px 0;
+      vertical-align: middle;
+    }
+    .bd-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      white-space: nowrap;
+    }
+    .bd-swatch {
+      width: 9px;
+      height: 9px;
+      border-radius: 2px;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+    .bd-table td.num {
+      text-align: right;
+      font-family: ui-monospace, Consolas, monospace;
+      font-weight: 600;
+      white-space: nowrap;
+      padding-left: 10px;
+      width: 1%;
+    }
+    .bd-table td.pct {
+      text-align: right;
+      font-family: ui-monospace, Consolas, monospace;
+      color: var(--dim);
+      white-space: nowrap;
+      padding-left: 10px;
+      font-size: 12px;
+      width: 1%;
+    }
+    .bd-table tr.warn td {
+      color: var(--warn);
+      font-weight: 600;
+    }
+    .top-turns {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+    .top-turn-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      padding: 2.5px 0;
+      border-bottom: 1px dashed var(--border);
+      min-width: 0;
+    }
+    .top-turn-row:last-child { border-bottom: none; }
+    .text-ellipsis {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+      flex: 1 1 auto;
+    }
+    .compact-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px 8px;
+      flex-wrap: nowrap;
+      padding-top: 8px;
+      border-top: 1px solid var(--border);
+    }
+    .compact-footer .copy-btn {
+      min-width: auto;
+      padding: 5px 10px;
+      font-size: 12.5px;
+      border-radius: 6px;
+    }
+    .compact-footer-hint {
+      font-size: 12px;
+      color: var(--dim);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+      flex: 1 1 auto;
+      text-align: center;
+    }
+    .compact-footer-hint.yellow { color: var(--warn); font-weight: 600; }
+    .compact-footer-hint.red { color: var(--err); font-weight: 600; }
+    .link-btn {
+      background: transparent;
+      border-color: transparent;
+      color: var(--accent);
+      padding: 4px 6px;
+      font-size: 12.5px;
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+    .link-btn:not(:disabled):hover {
+      background: var(--accent-soft);
+      border-color: transparent;
+    }
+    @media (max-width: 380px) {
+      .refresh-btn {
+        min-width: 34px;
+        padding: 6px 8px;
+      }
+      .refresh-btn .refresh-label {
+        display: none;
+      }
+      .settings-row {
+        grid-template-columns: 1fr;
+      }
+    }
+    @media (max-width: 319px) {
+      .compact-footer {
+        flex-wrap: wrap;
+      }
+      .compact-footer .link-btn {
+        margin-left: auto;
+      }
+    }
+    .history-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+    .history-summary {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+      margin-bottom: 8px;
+    }
+    .history-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+      table-layout: fixed;
+    }
+    .history-table th {
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      color: var(--dim);
+      text-transform: uppercase;
+      text-align: left;
+      padding: 4px 4px 6px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .history-table th.num,
+    .history-table td.num {
+      text-align: right;
+      font-family: ui-monospace, Consolas, monospace;
+      white-space: nowrap;
+      padding: 5px 0 5px 6px;
+    }
+    .history-table td {
+      padding: 5px 4px 5px 0;
+      border-bottom: 1px dashed var(--border);
+      vertical-align: middle;
+    }
+    .history-table tr:last-child td { border-bottom: none; }
+    .history-table tr.history-row-current td {
+      background: var(--accent-soft);
+      font-weight: 600;
+    }
+    .history-title-cell {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .history-cur-tag {
+      display: inline-block;
+      font-size: 10px;
+      font-weight: 700;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--accent-btn);
+      color: var(--accent-btn-fg);
+      margin-right: 4px;
+      vertical-align: middle;
+    }
+    .history-peak-cell {
+      display: inline-flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 4px;
+    }
+    .handoff-custom-box {
+      width: 100%;
+      min-height: 76px;
+      margin-top: 8px;
+      padding: 7px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--fg);
+      font-family: inherit;
+      font-size: 12.5px;
+      line-height: 1.45;
+      resize: vertical;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span id="liveDot" class="pulse-dot"></span>
+      <span class="brand-title">Session Pulse</span>
+    </div>
+    <div class="topbar-actions">
+      <div id="viewModeBar" class="view-switch" role="group" aria-label="Chế độ hiển thị">
+        <button type="button" class="seg-btn active" data-view-mode="compact" aria-pressed="true">Gọn</button>
+        <button type="button" class="seg-btn" data-view-mode="detail" aria-pressed="false">Chi tiết</button>
+      </div>
+      <button id="btnRefresh" type="button" class="refresh-btn" title="Làm mới dữ liệu phiên">
+        <svg class="refresh-icon" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+          <path d="M13.65 2.35A8 8 0 1 0 15.73 10h-2.08A6 6 0 1 1 12.22 3.78L10 6h5V1z" fill="currentColor"></path>
+        </svg>
+        <span class="refresh-label">Làm mới</span>
+      </button>
+    </div>
+  </header>
+
+  <div id="stateBanner" class="card">
+    <div class="status-banner">Đang nạp dữ liệu phiên...</div>
+  </div>
+
+  <main id="appView" hidden>
+    <div id="compactView">
+      <section class="compact-card">
+        <div id="compactHeader" class="session-sub" style="margin-bottom:4px"></div>
+        <div id="compactMetaBar" class="compact-meta-bar"></div>
+        <div id="compactBar" class="ctx-bar-wrap"></div>
+        <div id="compactCols" class="compact-cols"></div>
+        <div id="compactIdleHint" class="idle-hint" hidden></div>
+        <div class="compact-footer">
+          <button id="btnCopyHandoffCompact" type="button" class="primary copy-btn" title="Sao chép prompt handoff để lưu trạng thái phiên">
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" style="flex-shrink:0">
+              <rect x="5" y="5" width="9" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"></rect>
+              <path d="M3 11H2.5A1.5 1.5 0 0 1 1 9.5v-7A1.5 1.5 0 0 1 2.5 1h7A1.5 1.5 0 0 1 11 2.5V3" fill="none" stroke="currentColor" stroke-width="1.5"></path>
+            </svg>
+            <span>Copy Handoff</span>
+          </button>
+          <span id="compactFooterHint" class="compact-footer-hint"></span>
+          <button id="btnGoDetail" type="button" class="link-btn">Chi tiết →</button>
+        </div>
+      </section>
+    </div>
+
+    <div id="copyFeedback" class="copy-feedback" hidden></div>
+    <textarea id="copyFallbackBox" class="copy-fallback" readonly hidden></textarea>
+
+    <div id="detailView" hidden>
+      <section class="card">
+        <div id="statusHeader" class="session-sub" style="margin-bottom:6px"></div>
+        <div class="detail-model-row">
+          <span id="modelBadge" class="pill model-pill">—</span>
+          <div class="hero-action">
+            <button id="btnCopyHandoff" type="button" class="primary copy-btn" title="Sao chép prompt handoff để lưu trạng thái phiên">
+              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" style="flex-shrink:0">
+                <rect x="5" y="5" width="9" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"></rect>
+                <path d="M3 11H2.5A1.5 1.5 0 0 1 1 9.5v-7A1.5 1.5 0 0 1 2.5 1h7A1.5 1.5 0 0 1 11 2.5V3" fill="none" stroke="currentColor" stroke-width="1.5"></path>
+              </svg>
+              <span>Copy Handoff</span>
+            </button>
+          </div>
+        </div>
+        <div class="hero">
+          <div id="statusRing" class="ring-wrap"></div>
+          <div id="statusHeroInfo" class="hero-info"></div>
+        </div>
+        <div id="statusBody"></div>
+      </section>
+
+    <details id="accDetails" class="accordion">
+      <summary>Chi tiết kỹ thuật &amp; Biểu đồ</summary>
+      <div class="acc-body">
+        <div class="toolbar">
+          <span id="trendBadge" class="pill">Xu hướng: —</span>
+        </div>
+        <div id="chartLegend" class="legend">
+          <span><i class="swatch" style="background:var(--tok-cache)"></i>Cache Read</span>
+          <span id="legNew"><i class="swatch" style="background:var(--tok-new)"></i>Input mới</span>
+          <span><i class="swatch" style="background:var(--tok-out)"></i>Output</span>
+          <span id="legCtx"><i class="swatch" style="background:var(--line-ctx)"></i>Ngữ cảnh</span>
+        </div>
+        <div id="chartWrap" class="chart-box">
+          <div id="chartSvgHost"></div>
+          <div id="chartTip" class="chart-tip">Chạm hoặc click một cột để xem và cuộn tới bước đó.</div>
+        </div>
+        <div id="tabsBar" class="tabs">
+          <button type="button" class="tab-btn active" data-tab="steps">Steps</button>
+          <button type="button" class="tab-btn" data-tab="turns">Turns</button>
+          <button type="button" class="tab-btn" data-tab="tools">Tools</button>
+        </div>
+        <div id="tabPanel" class="list-wrap"></div>
+      </div>
+    </details>
+
+    <details id="accHistory" class="accordion">
+      <summary>Lịch sử phiên gần đây</summary>
+      <div class="acc-body">
+        <div class="history-toolbar">
+          <span class="preview-txt">So sánh Nền Step 1 &amp; Peak (read-only)</span>
+          <div id="historyLimitBar" class="view-switch" role="group" aria-label="Số phiên lịch sử">
+            <button type="button" class="seg-btn" data-history-limit="5" aria-pressed="false">5</button>
+            <button type="button" class="seg-btn active" data-history-limit="8" aria-pressed="true">8</button>
+            <button type="button" class="seg-btn" data-history-limit="10" aria-pressed="false">10</button>
+          </div>
+        </div>
+        <div id="historySummary" class="history-summary"></div>
+        <div id="historyList" class="preview-txt">Mở mục này để tải danh sách phiên gần đây.</div>
+      </div>
+    </details>
+
+    <details id="accSettings" class="accordion">
+      <summary id="accSettingsSummary">Cài đặt hiển thị &amp; Giao diện</summary>
+      <div class="acc-body">
+        <div class="settings-group">
+          <div id="lblLangHeading" class="settings-heading">Ngôn ngữ hiển thị</div>
+          <div id="langBar" class="seg-group" role="group" aria-label="Language">
+            <button type="button" class="seg-btn" data-lang="en" aria-pressed="false">English</button>
+            <button type="button" class="seg-btn active" data-lang="vi" aria-pressed="true">Tiếng Việt</button>
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <div id="lblHandoffHeading" class="settings-heading">Handoff Prompt</div>
+          <div id="handoffPresetBar" class="seg-group" role="group" aria-label="Handoff Prompt Preset">
+            <button type="button" class="seg-btn active" data-handoff-preset="universal" aria-pressed="true">Universal</button>
+            <button type="button" class="seg-btn" data-handoff-preset="file" aria-pressed="false">File Handoff</button>
+            <button type="button" class="seg-btn" data-handoff-preset="custom" aria-pressed="false">Custom</button>
+          </div>
+          <div id="handoffHint" class="preview-txt" style="margin-top:6px"></div>
+          <textarea id="inpHandoffCustom" class="handoff-custom-box" placeholder="Nhập prompt handoff tùy chỉnh của bạn..." hidden></textarea>
+          <div class="settings-actions" style="margin-top:6px">
+            <button id="btnResetHandoff" type="button">Khôi phục mặc định</button>
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <div id="lblThresholdHeading" class="settings-heading">Ngưỡng cảnh báo ngữ cảnh</div>
+          <div id="settingsMeta" class="preview-txt" style="margin-bottom:8px"></div>
+          <div class="settings-row">
+            <div class="field">
+              <label id="lblPerfWarn" for="inpPerfWarn">Ngưỡng cảnh báo (tokens)</label>
+              <input id="inpPerfWarn" type="number" min="1000" step="5000" />
+            </div>
+            <div class="field">
+              <label id="lblPerfCrit" for="inpPerfCrit">Ngưỡng quá tải (tokens)</label>
+              <input id="inpPerfCrit" type="number" min="2000" step="10000" />
+            </div>
+          </div>
+          <div class="settings-actions">
+            <button id="btnApplyThresholds" type="button">Áp dụng hiển thị</button>
+            <button id="btnResetThresholds" type="button">Khôi phục mặc định (config.json)</button>
+          </div>
+          <div id="settingsMsg" class="preview-txt" style="margin-top:6px"></div>
+        </div>
+
+        <div class="settings-group">
+          <div id="lblAppearanceHeading" class="settings-heading">Chế độ nền &amp; Màu sắc cá nhân</div>
+          <div id="themeModeBar" class="seg-group" role="group" aria-label="Chế độ nền">
+            <button type="button" class="seg-btn active" data-theme-mode="auto">Tự động</button>
+            <button type="button" class="seg-btn" data-theme-mode="light">Sáng</button>
+            <button type="button" class="seg-btn" data-theme-mode="dark">Tối</button>
+          </div>
+          <div id="accentPresetBar" class="swatch-row" aria-label="Bộ màu chủ đạo">
+            <span id="lblAccentColor" class="preview-txt">Màu nút &amp; nhấn:</span>
+            <button type="button" class="preset-dot" data-preset="blue" style="background:#2563eb" title="Xanh dương (Mặc định)"></button>
+            <button type="button" class="preset-dot" data-preset="emerald" style="background:#059669" title="Ngọc lục bảo"></button>
+            <button type="button" class="preset-dot" data-preset="violet" style="background:#7c3aed" title="Tím"></button>
+            <button type="button" class="preset-dot" data-preset="amber" style="background:#d97706" title="Cam"></button>
+            <button type="button" class="preset-dot" data-preset="rose" style="background:#db2777" title="Hồng đậm"></button>
+            <label class="color-item">
+              <span id="lblAccentCustom">Tùy chọn</span>
+              <input id="inpAccentColor" type="color" value="#2563eb" aria-label="Chọn màu chủ đạo" />
+            </label>
+          </div>
+          <div class="color-pickers">
+            <span id="lblChartColors" class="preview-txt">Màu biểu đồ:</span>
+            <label class="color-item"><span>Cache</span><input id="inpColorCache" type="color" value="#0d9488" /></label>
+            <label class="color-item"><span id="lblColorNew">Input mới</span><input id="inpColorNew" type="color" value="#d97706" /></label>
+            <label class="color-item"><span>Output</span><input id="inpColorOut" type="color" value="#2563eb" /></label>
+          </div>
+          <div class="settings-actions">
+            <button id="btnResetAppearance" type="button">Khôi phục màu mặc định</button>
+            <span id="lblStatusColorNote" class="preview-txt">3 màu trạng thái (Nhẹ / Cao / Quá tải) luôn giữ chuẩn để dễ nhận biết nhanh.</span>
+          </div>
+        </div>
+      </div>
+    </details>
+    </div>
+  </main>
+
+  <script>
+    (() => {
+      const POLL_MS = 3000;
+      const STORAGE_KEY = 'sessionPulse.uiThresholds.v1';
+      const STORAGE_APPEARANCE_KEY = 'sessionPulse.uiAppearance.v1';
+      const STORAGE_VIEW_KEY = 'sessionPulse.viewMode.v1';
+      const STORAGE_LANG_KEY = 'sessionPulse.lang.v1';
+      const STORAGE_HANDOFF_KEY = 'sessionPulse.handoffConfig.v1';
+      const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
+
+      const ACCENT_PRESETS = {
+        blue: { accent: '#1d4ed8', accentDark: '#93c5fd', btn: '#1d4ed8', btnDark: '#1d4ed8' },
+        emerald: { accent: '#047857', accentDark: '#6ee7b7', btn: '#047857', btnDark: '#047857' },
+        violet: { accent: '#6d28d9', accentDark: '#c4b5fd', btn: '#6d28d9', btnDark: '#6d28d9' },
+        amber: { accent: '#b45309', accentDark: '#fcd34d', btn: '#b45309', btnDark: '#b45309' },
+        rose: { accent: '#be185d', accentDark: '#f9a8d4', btn: '#be185d', btnDark: '#be185d' },
+      };
+
+      const liveDot = document.getElementById('liveDot');
+      const viewModeBar = document.getElementById('viewModeBar');
+      const modelBadge = document.getElementById('modelBadge');
+      const btnRefresh = document.getElementById('btnRefresh');
+      const stateBanner = document.getElementById('stateBanner');
+      const appView = document.getElementById('appView');
+      const compactView = document.getElementById('compactView');
+      const compactHeader = document.getElementById('compactHeader');
+      const compactMetaBar = document.getElementById('compactMetaBar');
+      const compactBar = document.getElementById('compactBar');
+      const compactCols = document.getElementById('compactCols');
+      const compactIdleHint = document.getElementById('compactIdleHint');
+      const compactFooterHint = document.getElementById('compactFooterHint');
+      const btnCopyHandoffCompact = document.getElementById('btnCopyHandoffCompact');
+      const btnGoDetail = document.getElementById('btnGoDetail');
+      const detailView = document.getElementById('detailView');
+      const statusHeader = document.getElementById('statusHeader');
+      const statusRing = document.getElementById('statusRing');
+      const statusHeroInfo = document.getElementById('statusHeroInfo');
+      const statusBody = document.getElementById('statusBody');
+      const btnCopyHandoff = document.getElementById('btnCopyHandoff');
+      const copyFeedback = document.getElementById('copyFeedback');
+      const copyFallbackBox = document.getElementById('copyFallbackBox');
+      const accDetails = document.getElementById('accDetails');
+      const accHistory = document.getElementById('accHistory');
+      const historyLimitBar = document.getElementById('historyLimitBar');
+      const historySummary = document.getElementById('historySummary');
+      const historyList = document.getElementById('historyList');
+      const langBar = document.getElementById('langBar');
+      const handoffPresetBar = document.getElementById('handoffPresetBar');
+      const handoffHint = document.getElementById('handoffHint');
+      const inpHandoffCustom = document.getElementById('inpHandoffCustom');
+      const btnResetHandoff = document.getElementById('btnResetHandoff');
+      const trendBadge = document.getElementById('trendBadge');
+      const chartSvgHost = document.getElementById('chartSvgHost');
+      const chartTip = document.getElementById('chartTip');
+      const tabsBar = document.getElementById('tabsBar');
+      const tabPanel = document.getElementById('tabPanel');
+      const settingsMeta = document.getElementById('settingsMeta');
+      const inpPerfWarn = document.getElementById('inpPerfWarn');
+      const inpPerfCrit = document.getElementById('inpPerfCrit');
+      const btnApplyThresholds = document.getElementById('btnApplyThresholds');
+      const btnResetThresholds = document.getElementById('btnResetThresholds');
+      const settingsMsg = document.getElementById('settingsMsg');
+      const themeModeBar = document.getElementById('themeModeBar');
+      const accentPresetBar = document.getElementById('accentPresetBar');
+      const inpAccentColor = document.getElementById('inpAccentColor');
+      const inpColorCache = document.getElementById('inpColorCache');
+      const inpColorNew = document.getElementById('inpColorNew');
+      const inpColorOut = document.getElementById('inpColorOut');
+      const btnResetAppearance = document.getElementById('btnResetAppearance');
+
+      const COPY_BTN_DEFAULT_HTML = btnCopyHandoff.innerHTML;
+      const COPY_COMPACT_BTN_DEFAULT_HTML = btnCopyHandoffCompact.innerHTML;
+      const REFRESH_BTN_DEFAULT_HTML = btnRefresh.innerHTML;
+
+      let inFlightPromise = null;
+      let manualRefreshing = false;
+      let lastSig = '';
+      let currentData = null;
+      let activeTab = 'steps';
+      let highlightedStepIdx = null;
+      let copyResetTimer = null;
+      let refreshResetTimer = null;
+      let themeObserver = null;
+      let customThresholds = loadSavedThresholds();
+      let appearance = loadSavedAppearance();
+      let viewMode = loadSavedViewMode();
+      let userSavedLang = loadSavedLang();
+      let uiLang = userSavedLang || 'vi';
+      let handoffConfig = loadSavedHandoffConfig();
+
+      function normalizeLang(val, fallback = 'vi') {
+        const s = String(val || '').trim().toLowerCase();
+        if (s === 'en' || s === 'vi') return s;
+        return fallback === 'en' ? 'en' : 'vi';
+      }
+
+      function loadSavedLang() {
+        try {
+          const raw = localStorage.getItem(STORAGE_LANG_KEY);
+          return raw === 'en' || raw === 'vi' ? raw : '';
+        } catch {
+          return '';
+        }
+      }
+
+      function saveLang(lang) {
+        try {
+          localStorage.setItem(STORAGE_LANG_KEY, normalizeLang(lang, 'vi'));
+        } catch {
+          // ignore storage errors
+        }
+      }
+
+      function normalizeHandoffConfig(raw) {
+        const preset = raw && (raw.preset === 'universal' || raw.preset === 'file' || raw.preset === 'custom')
+          ? raw.preset
+          : 'universal';
+        const custom = raw && typeof raw.custom === 'string' ? raw.custom : '';
+        return { preset, custom };
+      }
+
+      function loadSavedHandoffConfig() {
+        try {
+          const raw = localStorage.getItem(STORAGE_HANDOFF_KEY);
+          if (!raw) return { preset: 'universal', custom: '' };
+          return normalizeHandoffConfig(JSON.parse(raw));
+        } catch {
+          return { preset: 'universal', custom: '' };
+        }
+      }
+
+      function saveHandoffConfig(cfg) {
+        try {
+          localStorage.setItem(STORAGE_HANDOFF_KEY, JSON.stringify(normalizeHandoffConfig(cfg)));
+        } catch {
+          // ignore storage errors
+        }
+      }
+
+      function applyStaticI18n() {
+        const isEn = uiLang === 'en';
+        document.documentElement.lang = isEn ? 'en' : 'vi';
+        const setTxt = (id, text) => {
+          const el = document.getElementById(id);
+          if (el) el.textContent = text;
+        };
+        if (viewModeBar) {
+          for (const btn of viewModeBar.querySelectorAll('[data-view-mode]')) {
+            if (btn.dataset.viewMode === 'compact') btn.textContent = isEn ? 'Compact' : 'Gọn';
+            if (btn.dataset.viewMode === 'detail') btn.textContent = isEn ? 'Detail' : 'Chi tiết';
+          }
+        }
+        const refreshLabel = btnRefresh && btnRefresh.querySelector ? btnRefresh.querySelector('.refresh-label') : null;
+        if (refreshLabel && !btnRefresh.classList.contains('refreshed') && !btnRefresh.classList.contains('refresh-err')) {
+          refreshLabel.textContent = isEn ? 'Refresh' : 'Làm mới';
+        }
+        if (btnRefresh && !btnRefresh.classList.contains('refreshed') && !btnRefresh.classList.contains('refresh-err')) {
+          btnRefresh.title = isEn ? 'Refresh session data' : 'Làm mới dữ liệu phiên';
+        }
+        const copyTip = isEn ? 'Copy handoff prompt to save session state' : 'Sao chép prompt handoff để lưu trạng thái phiên';
+        if (btnCopyHandoff) btnCopyHandoff.title = copyTip;
+        if (btnCopyHandoffCompact) btnCopyHandoffCompact.title = copyTip;
+        if (btnGoDetail) btnGoDetail.textContent = isEn ? 'Detail →' : 'Chi tiết →';
+        setTxt('accSettingsSummary', isEn ? 'Display & Theme Settings' : 'Cài đặt hiển thị & Giao diện');
+        setTxt('lblLangHeading', isEn ? 'Display Language' : 'Ngôn ngữ hiển thị');
+        setTxt('lblHandoffHeading', isEn ? 'Handoff Prompt' : 'Handoff Prompt');
+        setTxt('lblThresholdHeading', isEn ? 'Context Alert Thresholds' : 'Ngưỡng cảnh báo ngữ cảnh');
+        setTxt('lblPerfWarn', isEn ? 'Warning threshold (tokens)' : 'Ngưỡng cảnh báo (tokens)');
+        setTxt('lblPerfCrit', isEn ? 'Overload threshold (tokens)' : 'Ngưỡng quá tải (tokens)');
+        setTxt('lblAppearanceHeading', isEn ? 'Theme Mode & Accent Colors' : 'Chế độ nền & Màu sắc cá nhân');
+        setTxt('lblAccentColor', isEn ? 'Accent color:' : 'Màu nút & nhấn:');
+        setTxt('lblAccentCustom', isEn ? 'Custom' : 'Tùy chọn');
+        setTxt('lblChartColors', isEn ? 'Chart colors:' : 'Màu biểu đồ:');
+        setTxt('lblColorNew', isEn ? 'New input' : 'Input mới');
+        setTxt('lblStatusColorNote', isEn ? 'Status colors (Healthy / High / Overload) stay fixed for instant recognition.' : '3 màu trạng thái (Nhẹ / Cao / Quá tải) luôn giữ chuẩn để dễ nhận biết nhanh.');
+        setTxt('btnResetHandoff', isEn ? 'Reset to default' : 'Khôi phục mặc định');
+        setTxt('btnApplyThresholds', isEn ? 'Apply display' : 'Áp dụng hiển thị');
+        setTxt('btnResetThresholds', isEn ? 'Reset defaults (config.json)' : 'Khôi phục mặc định (config.json)');
+        setTxt('btnResetAppearance', isEn ? 'Reset default colors' : 'Khôi phục màu mặc định');
+        const legNew = document.getElementById('legNew');
+        if (legNew) legNew.innerHTML = `<i class="swatch" style="background:var(--tok-new)"></i>${isEn ? 'New input' : 'Input mới'}`;
+        const legCtx = document.getElementById('legCtx');
+        if (legCtx) legCtx.innerHTML = `<i class="swatch" style="background:var(--line-ctx)"></i>${isEn ? 'Context' : 'Ngữ cảnh'}`;
+        if (themeModeBar) {
+          for (const btn of themeModeBar.querySelectorAll('.seg-btn')) {
+            if (btn.dataset.themeMode === 'auto') btn.textContent = isEn ? 'Auto' : 'Tự động';
+            if (btn.dataset.themeMode === 'light') btn.textContent = isEn ? 'Light' : 'Sáng';
+            if (btn.dataset.themeMode === 'dark') btn.textContent = isEn ? 'Dark' : 'Tối';
+          }
+        }
+        if (accDetails && accDetails.querySelector) {
+          const sum = accDetails.querySelector('summary');
+          if (sum) sum.textContent = isEn ? 'Technical Details & Chart' : 'Chi tiết kỹ thuật & Biểu đồ';
+        }
+        if (accHistory && accHistory.querySelector) {
+          const sum = accHistory.querySelector('summary');
+          if (sum) sum.textContent = isEn ? 'Recent Sessions' : 'Lịch sử phiên gần đây';
+          const sub = accHistory.querySelector('.history-toolbar .preview-txt');
+          if (sub) sub.textContent = isEn ? 'Compare Base Step 1 & Peak (read-only)' : 'So sánh Nền Step 1 & Peak (read-only)';
+        }
+        if (historyList && (!accHistory || !accHistory.open)) {
+          historyList.textContent = isEn ? 'Open this section to load recent sessions.' : 'Mở mục này để tải danh sách phiên gần đây.';
+        }
+        if (chartTip && highlightedStepIdx === null) {
+          chartTip.textContent = isEn ? 'Hover or click a bar to inspect and scroll to that step.' : 'Chạm hoặc click một cột để xem và cuộn tới bước đó.';
+        }
+        if (langBar) {
+          for (const btn of langBar.querySelectorAll('[data-lang]')) {
+            const active = btn.dataset.lang === uiLang;
+            btn.classList.toggle('active', active);
+            btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+          }
+        }
+        syncHandoffSettingsUi();
+      }
+
+      function syncHandoffSettingsUi() {
+        const isEn = uiLang === 'en';
+        if (handoffPresetBar) {
+          for (const btn of handoffPresetBar.querySelectorAll('[data-handoff-preset]')) {
+            const active = btn.dataset.handoffPreset === handoffConfig.preset;
+            btn.classList.toggle('active', active);
+            btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+          }
+        }
+        if (inpHandoffCustom) {
+          inpHandoffCustom.hidden = handoffConfig.preset !== 'custom';
+          inpHandoffCustom.placeholder = isEn
+            ? 'Enter your custom handoff prompt...'
+            : 'Nhập prompt handoff tùy chỉnh của bạn...';
+          if (inpHandoffCustom.value !== handoffConfig.custom) {
+            inpHandoffCustom.value = handoffConfig.custom;
+          }
+        }
+        if (handoffHint) {
+          if (handoffConfig.preset === 'universal') {
+            handoffHint.textContent = isEn
+              ? 'Self-contained summary + starter prompt directly in chat (no file required).'
+              : 'Tóm tắt tự chứa + prompt mồi ngay trong chat (không cần file HANDOFF).';
+          } else if (handoffConfig.preset === 'file') {
+            handoffHint.textContent = isEn
+              ? 'Updates your project HANDOFF file safely without overwriting background context.'
+              : 'Cập nhật an toàn file HANDOFF của dự án hiện tại (không xóa dữ liệu nền).';
+          } else {
+            handoffHint.textContent = isEn
+              ? 'Uses your custom prompt below (falls back to Universal if left empty).'
+              : 'Dùng prompt tùy chỉnh bên dưới (tự dùng Universal nếu để trống).';
+          }
+        }
+      }
+
+      const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => (
+        { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+      ));
+
+      function validHex(v) {
+        return typeof v === 'string' && HEX_COLOR_RE.test(v.trim()) ? v.trim().toLowerCase() : '';
+      }
+
+      function hexToRgb(hex) {
+        const h = validHex(hex);
+        if (!h) return null;
+        return {
+          r: parseInt(h.slice(1, 3), 16),
+          g: parseInt(h.slice(3, 5), 16),
+          b: parseInt(h.slice(5, 7), 16),
+        };
+      }
+
+      function pickContrastFg(hex) {
+        const rgb = hexToRgb(hex);
+        if (!rgb) return '#ffffff';
+        const lin = (c) => {
+          const s = c / 255;
+          return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+        };
+        const lum = 0.2126 * lin(rgb.r) + 0.7152 * lin(rgb.g) + 0.0722 * lin(rgb.b);
+        return lum > 0.36 ? '#0f172a' : '#ffffff';
+      }
+
+      function hexToSoftRgba(hex, alpha) {
+        const rgb = hexToRgb(hex);
+        return rgb ? `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${alpha})` : '';
+      }
+
+      function loadSavedThresholds() {
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY);
+          if (!raw) return null;
+          const p = JSON.parse(raw);
+          const warn = Number(p?.perfWarn);
+          const crit = Number(p?.perfCrit);
+          if (Number.isFinite(warn) && warn > 0 && Number.isFinite(crit) && crit >= warn) {
+            return { perfWarn: Math.trunc(warn), perfCrit: Math.trunc(crit) };
+          }
+        } catch {
+          // Ignore storage restrictions
+        }
+        return null;
+      }
+
+      function saveThresholds(val) {
+        try {
+          if (!val) localStorage.removeItem(STORAGE_KEY);
+          else localStorage.setItem(STORAGE_KEY, JSON.stringify(val));
+        } catch {
+          // Ignore storage restrictions
+        }
+      }
+
+      function defaultAppearance() {
+        return {
+          themeMode: 'auto',
+          preset: 'blue',
+          accentColor: '',
+          chartCache: '',
+          chartNew: '',
+          chartOut: '',
+        };
+      }
+
+      function loadSavedAppearance() {
+        const base = defaultAppearance();
+        try {
+          const raw = localStorage.getItem(STORAGE_APPEARANCE_KEY);
+          if (!raw) return base;
+          const p = JSON.parse(raw);
+          if (!p || typeof p !== 'object') return base;
+          if (p.themeMode === 'auto' || p.themeMode === 'light' || p.themeMode === 'dark') {
+            base.themeMode = p.themeMode;
+          }
+          if (p.preset === 'custom' || Object.hasOwn(ACCENT_PRESETS, p.preset)) {
+            base.preset = p.preset;
+          }
+          base.accentColor = validHex(p.accentColor);
+          base.chartCache = validHex(p.chartCache);
+          base.chartNew = validHex(p.chartNew);
+          base.chartOut = validHex(p.chartOut);
+        } catch {
+          // Ignore storage restrictions
+        }
+        return base;
+      }
+
+      function saveAppearance(val) {
+        try {
+          localStorage.setItem(STORAGE_APPEARANCE_KEY, JSON.stringify(val));
+        } catch {
+          // Ignore storage restrictions
+        }
+      }
+
+      function normalizeViewMode(val) {
+        return val === 'detail' ? 'detail' : 'compact';
+      }
+
+      function loadSavedViewMode() {
+        try {
+          return normalizeViewMode(localStorage.getItem(STORAGE_VIEW_KEY));
+        } catch {
+          return 'compact';
+        }
+      }
+
+      function saveViewMode(mode) {
+        try {
+          localStorage.setItem(STORAGE_VIEW_KEY, normalizeViewMode(mode));
+        } catch {
+          // Ignore storage restrictions
+        }
+      }
+
+      function applyViewMode() {
+        const mode = normalizeViewMode(viewMode);
+        viewMode = mode;
+        const isCompact = mode === 'compact';
+        compactView.hidden = !isCompact;
+        detailView.hidden = isCompact;
+        for (const btn of viewModeBar.querySelectorAll('[data-view-mode]')) {
+          const active = btn.dataset.viewMode === mode;
+          btn.classList.toggle('active', active);
+          btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        }
+      }
+
+      function isDarkToneActive() {
+        const tone = document.documentElement.dataset.pulseTone;
+        if (tone === 'dark') return true;
+        if (tone === 'light') return false;
+        return Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+      }
+
+      function applyAppearanceStyles() {
+        const root = document.documentElement;
+        const dark = isDarkToneActive();
+
+        let accent = '';
+        let btn = '';
+        if (appearance.preset === 'custom' && validHex(appearance.accentColor)) {
+          accent = validHex(appearance.accentColor);
+          btn = accent;
+        } else {
+          const pr = ACCENT_PRESETS[appearance.preset] || ACCENT_PRESETS.blue;
+          accent = dark ? pr.accentDark : pr.accent;
+          btn = dark ? pr.btnDark : pr.btn;
+        }
+
+        if (appearance.preset === 'blue' && !appearance.accentColor) {
+          root.style.removeProperty('--accent');
+          root.style.removeProperty('--accent-btn');
+          root.style.removeProperty('--accent-btn-fg');
+          root.style.removeProperty('--accent-soft');
+        } else {
+          root.style.setProperty('--accent', accent);
+          root.style.setProperty('--accent-btn', btn);
+          root.style.setProperty('--accent-btn-fg', pickContrastFg(btn));
+          const soft = hexToSoftRgba(accent, dark ? 0.18 : 0.12);
+          if (soft) root.style.setProperty('--accent-soft', soft);
+        }
+
+        const setOrClear = (prop, hex) => {
+          const clean = validHex(hex);
+          if (clean) root.style.setProperty(prop, clean);
+          else root.style.removeProperty(prop);
+        };
+        setOrClear('--tok-cache', appearance.chartCache);
+        setOrClear('--tok-new', appearance.chartNew);
+        setOrClear('--tok-out', appearance.chartOut);
+
+        for (const b of themeModeBar.querySelectorAll('.seg-btn')) {
+          b.classList.toggle('active', b.dataset.themeMode === appearance.themeMode);
+        }
+        for (const d of accentPresetBar.querySelectorAll('.preset-dot')) {
+          d.classList.toggle('active', d.dataset.preset === appearance.preset);
+        }
+        inpAccentColor.value = validHex(appearance.accentColor) || btn;
+        inpColorCache.value = validHex(appearance.chartCache) || (dark ? '#2dd4bf' : '#0d9488');
+        inpColorNew.value = validHex(appearance.chartNew) || (dark ? '#fbbf24' : '#d97706');
+        inpColorOut.value = validHex(appearance.chartOut) || (dark ? '#60a5fa' : '#2563eb');
+        if (themeObserver) themeObserver.takeRecords();
+      }
+
+      function syncThemeTone() {
+        delete document.documentElement.dataset.pulseTone;
+        delete document.documentElement.dataset.pulseForce;
+        if (appearance.themeMode === 'light' || appearance.themeMode === 'dark') {
+          document.documentElement.dataset.pulseTone = appearance.themeMode;
+          document.documentElement.dataset.pulseForce = '1';
+          applyAppearanceStyles();
+          return;
+        }
+        try {
+          const bodyCls = document.body.className || '';
+          const htmlCls = document.documentElement.className || '';
+          const combined = `${bodyCls} ${htmlCls}`;
+          const dataTheme = String(document.body.dataset.theme || document.documentElement.dataset.theme || '').toLowerCase();
+          if (/\bvscode-dark\b|\bvscode-high-contrast\b/i.test(combined) || dataTheme === 'dark') {
+            document.documentElement.dataset.pulseTone = 'dark';
+            applyAppearanceStyles();
+            return;
+          }
+          if (/\bvscode-light\b/i.test(combined) || dataTheme === 'light') {
+            document.documentElement.dataset.pulseTone = 'light';
+            applyAppearanceStyles();
+            return;
+          }
+          const rootCs = getComputedStyle(document.documentElement);
+          const bodyCs = getComputedStyle(document.body);
+          const hasHostVars = Boolean(
+            rootCs.getPropertyValue('--vscode-sideBar-background').trim() ||
+            rootCs.getPropertyValue('--vscode-editor-background').trim() ||
+            bodyCs.getPropertyValue('--vscode-sideBar-background').trim() ||
+            bodyCs.getPropertyValue('--vscode-editor-background').trim()
+          );
+          if (hasHostVars) {
+            const bg = bodyCs.backgroundColor || '';
+            const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/i);
+            const alpha = m && m[4] !== undefined ? Number(m[4]) : 1;
+            if (m && alpha > 0) {
+              const lum = 0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3]);
+              document.documentElement.dataset.pulseTone = lum < 128 ? 'dark' : 'light';
+            }
+          }
+        } catch {
+          // Let @media (prefers-color-scheme: dark) govern fallback cleanly
+        }
+        applyAppearanceStyles();
+      }
+
+      function getConversationId() {
+        const fromSidecar = window.sidecar && typeof window.sidecar.conversationId === 'string'
+          ? window.sidecar.conversationId.trim()
+          : '';
+        if (fromSidecar) return fromSidecar;
+        const params = new URLSearchParams(location.search);
+        return (params.get('conversationId') || '').trim();
+      }
+
+      function getFetcher() {
+        return (window.sidecar && typeof window.sidecar.fetch === 'function')
+          ? window.sidecar.fetch.bind(window.sidecar)
+          : fetch;
+      }
+
+      function fmtTok(n) {
+        const v = Number(n);
+        if (!Number.isFinite(v)) return '0';
+        const sign = v < 0 ? '-' : '';
+        const a = Math.abs(v);
+        if (a >= 1e6) return sign + (a / 1e6).toFixed(2) + 'M';
+        if (a >= 1e3) return sign + (a / 1e3).toFixed(1) + 'K';
+        return sign + String(Math.round(a));
+      }
+
+      function fmtTime(tsSec) {
+        const n = Number(tsSec);
+        if (!Number.isFinite(n) || n <= 0) return '—';
+        try {
+          return new Date(n * 1000).toLocaleTimeString('vi-VN', { hour12: false });
+        } catch {
+          return '—';
+        }
+      }
+
+      function optStateTone(state) {
+        if (state === 'new') return 'red';
+        if (state === 'near') return 'yellow';
+        return 'green';
+      }
+
+      function computeIdleState(lastStepTsSec, activeModel, currentContext, nowMs = Date.now()) {
+        const ts = Number(lastStepTsSec);
+        const nowSec = Math.floor(Number(nowMs) / 1000);
+        if (!Number.isFinite(ts) || ts <= 0 || !Number.isFinite(nowSec)) {
+          return { idleSec: 0, label: '', warn: false, hint: '' };
+        }
+        const idleSec = Math.max(0, nowSec - ts);
+        const totalMin = Math.floor(idleSec / 60);
+        if (totalMin < 1) {
+          return { idleSec, label: '', warn: false, hint: '' };
+        }
+        const h = Math.floor(totalMin / 60);
+        const rem = totalMin % 60;
+        const durTxt = totalMin < 60 ? `${totalMin}p` : (rem > 0 ? `${h}h${rem}p` : `${h}h`);
+        const isClaude = /claude/i.test(String(activeModel || ''));
+        const warnMin = isClaude ? 5 : 10;
+        const ctx = Number(currentContext) || 0;
+        const warn = ctx >= 100_000 && idleSec >= warnMin * 60;
+        const hint = warn
+          ? `Phiên nặng đã nghỉ ${durTxt} — cache có thể đã nguội; nếu kết quả đã lưu file, cân nhắc mở phiên mới thay vì gõ tiếp để tránh đọc lại toàn bộ ngữ cảnh.`
+          : '';
+        return { idleSec, label: `Nghỉ: ${durTxt}`, warn, hint };
+      }
+
+      function updateIdleIndicator() {
+        const badge = document.getElementById('idleBadge');
+        const hintEl = document.getElementById('idleHint');
+        const compactIdleBadge = document.getElementById('compactIdleBadge');
+        if (!currentData || !currentData.ok) {
+          if (badge) badge.hidden = true;
+          if (hintEl) hintEl.hidden = true;
+          if (compactIdleBadge) compactIdleBadge.hidden = true;
+          if (compactIdleHint) compactIdleHint.hidden = true;
+          return;
+        }
+        const activeModel = currentData.last_model || currentData.primary_model || '';
+        const currCtx = Number(currentData.totals?.current_context) || 0;
+        const idle = computeIdleState(currentData.last_step_timestamp, activeModel, currCtx, Date.now());
+        const isEn = typeof uiLang === 'string' && uiLang === 'en';
+        const idleDurEn = idle.label ? idle.label.replace(/^Nghỉ:\s*/, '').replace(/p$/, 'm') : '';
+        const displayLabel = isEn && idleDurEn ? `Idle: ${idleDurEn}` : idle.label;
+        const displayHint = isEn && idle.warn
+          ? `Heavy session idle for ${idleDurEn} — cache may have cooled down; if progress is saved, consider starting a fresh chat to avoid reloading the entire context.`
+          : idle.hint;
+        for (const el of [badge, compactIdleBadge]) {
+          if (!el) continue;
+          if (displayLabel) {
+            el.hidden = false;
+            el.textContent = displayLabel;
+            el.className = `pill ${idle.warn ? 'yellow' : ''}`.trim();
+            el.title = idle.warn ? displayHint : (isEn ? 'Time since last model step' : 'Thời gian từ bước gọi model gần nhất');
+          } else {
+            el.hidden = true;
+          }
+        }
+        for (const el of [hintEl, compactIdleHint]) {
+          if (!el) continue;
+          if (idle.warn && displayHint) {
+            el.hidden = false;
+            el.textContent = displayHint;
+          } else {
+            el.hidden = true;
+            el.textContent = '';
+          }
+        }
+      }
+
+      function getEffectiveZoneState(data) {
+        const t = data.totals || {};
+        const opt = data.optimum || {};
+        const curr = Number(t.current_context) || 0;
+        const win = Number(data.context_window) || 1_000_000;
+        const backendWarn = Number(data.perf_warn) || 150_000;
+        const backendCrit = Number(data.perf_crit) || 300_000;
+        const capMax = Math.round(win * 0.9);
+        const effWarn = customThresholds ? Math.min(customThresholds.perfWarn, capMax) : backendWarn;
+        const effCrit = customThresholds ? Math.min(Math.max(effWarn, customThresholds.perfCrit), capMax) : backendCrit;
+        const isCustom = Boolean(customThresholds && (effWarn !== backendWarn || effCrit !== backendCrit));
+
+        let zone = 'green';
+        if (curr >= effCrit) zone = 'red';
+        else if (curr >= effWarn) zone = 'yellow';
+
+        const isEn = typeof uiLang === 'string' && uiLang === 'en';
+        const zoneMeta = isEn
+          ? {
+              green: {
+                label: 'Healthy context',
+                advice: 'Context is light — continue working comfortably.',
+              },
+              yellow: {
+                label: 'High context',
+                advice: 'Context is growing high — consider /compact or saving a Handoff while cache is still warm before a long break.',
+              },
+              red: {
+                label: 'Overloaded context',
+                advice: 'Context is overloaded — save a Handoff while cache is still warm and start a fresh chat to avoid quality degradation.',
+              },
+            }
+          : {
+              green: {
+                label: 'Ngữ cảnh nhẹ',
+                advice: 'Ngữ cảnh đang nhẹ — tiếp tục làm việc thoải mái.',
+              },
+              yellow: {
+                label: 'Ngữ cảnh cao',
+                advice: 'Ngữ cảnh đang ở mức cao — theo dõi độ phình và cân nhắc /compact hoặc lưu Handoff trước khi nghỉ lâu (lúc cache còn nóng).',
+              },
+              red: {
+                label: 'Ngữ cảnh quá tải',
+                advice: 'Ngữ cảnh đã quá tải — nên lưu Handoff ngay khi cache còn nóng và mở phiên chat mới để tránh suy giảm chất lượng.',
+              },
+            };
+
+        return {
+          zone,
+          label: zoneMeta[zone].label,
+          advice: isEn ? zoneMeta[zone].advice : (isCustom ? zoneMeta[zone].advice : (opt.perf_advice || zoneMeta[zone].advice)),
+          effWarn,
+          effCrit,
+          isCustom,
+        };
+      }
+
+      function buildHandoffPrompt(cfg = handoffConfig, lang = uiLang) {
+        const l = normalizeLang(lang, 'vi');
+        const c = normalizeHandoffConfig(cfg);
+        const universalVi =
+          'Tóm tắt phiên làm việc hiện tại thật ngắn gọn (Mục tiêu, Đã hoàn thành, Quyết định quan trọng, Việc đang dở, Bước tiếp theo) ngay trong khung chat này, không cần tạo file; đồng thời soạn sẵn 1 câu prompt mồi ngắn để tôi dán vào phiên chat mới và làm tiếp ngay.';
+        const universalEn =
+          'Summarize this session concisely right here in chat (Goal, Done, Key Decisions, Open Issues, Next Step) without creating any file, and write 1 short starter prompt I can paste into a new chat to continue immediately.';
+        const fileVi =
+          'Cập nhật đúng file HANDOFF của dự án/nhánh hiện tại (chỉ bổ sung tiến độ & bước tiếp theo, không xóa dữ liệu nền còn hiệu lực; nếu workspace không dùng file HANDOFF thì tóm tắt thẳng ra chat). Xong việc, soạn 1 câu prompt mồi ngắn gọn kèm đường dẫn file cần đọc và bước tiếp theo để dán sang phiên chat mới.';
+        const fileEn =
+          'Update the current project HANDOFF file (append progress, key decisions, and next steps without deleting existing background; if this project has no HANDOFF file, summarize directly in chat). Then write 1 short starter prompt including the file path and next step to paste into a new chat.';
+
+        if (c.preset === 'custom') {
+          const trimmed = c.custom.trim();
+          if (trimmed) return trimmed;
+        }
+        if (c.preset === 'file') {
+          return l === 'en' ? fileEn : fileVi;
+        }
+        return l === 'en' ? universalEn : universalVi;
+      }
+
+      function resetCopyButton() {
+        clearTimeout(copyResetTimer);
+        copyResetTimer = null;
+        btnCopyHandoff.classList.remove('copied');
+        btnCopyHandoff.innerHTML = COPY_BTN_DEFAULT_HTML;
+        btnCopyHandoffCompact.classList.remove('copied');
+        btnCopyHandoffCompact.innerHTML = COPY_COMPACT_BTN_DEFAULT_HTML;
+      }
+
+      async function copyText(text) {
+        clearTimeout(copyResetTimer);
+        let copied = false;
+        try {
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            await navigator.clipboard.writeText(text);
+            copied = true;
+          }
+        } catch {
+          copied = false;
+        }
+        if (!copied) {
+          try {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.setAttribute('readonly', '');
+            ta.style.position = 'fixed';
+            ta.style.left = '-9999px';
+            document.body.appendChild(ta);
+            ta.select();
+            copied = document.execCommand('copy');
+            document.body.removeChild(ta);
+          } catch {
+            copied = false;
+          }
+        }
+        if (copied) {
+          copyFeedback.hidden = true;
+          copyFallbackBox.hidden = true;
+          for (const btn of [btnCopyHandoff, btnCopyHandoffCompact]) {
+            btn.classList.add('copied');
+            btn.textContent = uiLang === 'en' ? '✓ Copied!' : '✓ Đã copy!';
+          }
+          copyResetTimer = setTimeout(resetCopyButton, 2500);
+        } else {
+          resetCopyButton();
+          copyFallbackBox.value = text;
+          copyFallbackBox.hidden = false;
+          copyFallbackBox.focus();
+          copyFallbackBox.select();
+          copyFeedback.textContent = uiLang === 'en'
+            ? 'Cannot access clipboard automatically — press Ctrl+C in the box below.'
+            : 'Không tự truy cập clipboard — nhấn Ctrl+C trong ô bên dưới.';
+          copyFeedback.hidden = false;
+        }
+      }
+
+      function fmtPctUsed(pct) {
+        const p = Number(pct);
+        if (!Number.isFinite(p) || p <= 0) return '0%';
+        if (p < 0.1) return '<0.1%';
+        if (p < 1) return p.toFixed(1) + '%';
+        return Math.round(p) + '%';
+      }
+
+      function pctOfWin(tok, win) {
+        const w = Number(win);
+        const v = Number(tok);
+        if (!Number.isFinite(w) || w <= 0 || !Number.isFinite(v) || v <= 0) return '0%';
+        const p = (v / w) * 100;
+        if (p < 0.1) return '<0.1%';
+        return `${Math.round(p * 10) / 10}%`;
+      }
+
+      function buildCompactModel(data, zoneInfo) {
+        const t = data?.totals || {};
+        const opt = data?.optimum || {};
+        const win = Math.max(1, Number(data?.context_window) || 1_000_000);
+        const curr = Math.max(0, Number(t.current_context) || 0);
+        const baseRaw = Math.max(0, Number(t.base_context) || 0);
+        const isCompactedBase = curr < baseRaw;
+        const baseSeg = Math.min(baseRaw, curr);
+        const growthSeg = Math.max(0, curr - baseSeg);
+        const freeTok = Math.max(0, win - curr);
+
+        const basePct = Math.min(100, (baseSeg / win) * 100);
+        const growthPct = Math.min(100 - basePct, (growthSeg / win) * 100);
+        const freePct = Math.max(0, 100 - basePct - growthPct);
+
+        const usedPct = Math.max(0, Number(data?.ctx_window_pct) || (curr / win) * 100);
+        const usedPctLabel = fmtPctUsed(usedPct);
+        const cacheHitPct = Math.max(0, Number(t.cache_hit_pct) || 0);
+        const hasCacheUsage = cacheHitPct > 0 || (Number(t.tokens_saved_by_cache) || 0) > 0 || curr > 0;
+        const optScore = Math.max(0, Math.min(100, Math.round(Number(opt.score ?? 100) || 0)));
+
+        const missCount = Number(data?.cache_miss_count) || 0;
+        const missReloaded = Number(data?.tokens_reloaded_by_miss) || 0;
+        const modelSwitches = Number(data?.model_switch_count) || 0;
+        const missEvents = Array.isArray(data?.cache_miss_events) ? data.cache_miss_events : [];
+        const missTip = missEvents.slice(-5).map((e) => `#${e.step_index}: ${e.label} (${fmtTok(e.reloaded_tokens)})`).join(' | ');
+
+        const isEn = typeof uiLang === 'string' && uiLang === 'en';
+        const breakdownRows = [
+          {
+            label: isCompactedBase ? (isEn ? 'After /compact' : 'Sau /compact') : (isEn ? 'Base Step 1' : 'Nền Step 1'),
+            value: fmtTok(baseSeg),
+            pctText: pctOfWin(baseSeg, win),
+            swatch: 'var(--accent)',
+            warn: false,
+            title: isCompactedBase
+              ? (isEn ? `Original Base Step 1 ${fmtTok(baseRaw)} → after /compact ${fmtTok(baseSeg)}` : `Nền Step 1 gốc ${fmtTok(baseRaw)} → sau /compact còn ${fmtTok(baseSeg)}`)
+              : '',
+          },
+          { label: isEn ? 'Growth' : 'Phát sinh', value: growthSeg > 0 ? `+${fmtTok(growthSeg)}` : '0', pctText: pctOfWin(growthSeg, win), swatch: 'var(--tok-new)', warn: false, title: '' },
+          { label: isEn ? 'Free' : 'Còn trống', value: fmtTok(freeTok), pctText: pctOfWin(freeTok, win), swatch: 'var(--border)', warn: false, title: '' },
+        ];
+        if (missCount > 0) {
+          breakdownRows.push({
+            label: isEn ? 'Cache misses' : 'Gãy cache',
+            value: isEn ? `${missCount}x` : `${missCount} lần`,
+            pctText: missReloaded > 0 ? fmtTok(missReloaded) : '',
+            swatch: 'var(--warn)',
+            warn: true,
+            title: missTip,
+          });
+        }
+        if (modelSwitches > 0) {
+          breakdownRows.push({
+            label: isEn ? 'Model switches' : 'Đổi model',
+            value: isEn ? `${modelSwitches}x` : `${modelSwitches} lần`,
+            pctText: '',
+            swatch: 'var(--warn)',
+            warn: true,
+            title: isEn ? 'Switching models mid-session resets KV cache' : 'Đổi model giữa phiên làm reset KV cache',
+          });
+        }
+
+        const stepDeltaByTurn = new Map();
+        const stepCountByTurn = new Map();
+        for (const s of (Array.isArray(data?.steps) ? data.steps : [])) {
+          const ti = Number(s?.turn_index);
+          if (!Number.isFinite(ti) || ti <= 0) continue;
+          stepCountByTurn.set(ti, (stepCountByTurn.get(ti) || 0) + 1);
+          if (s?.has_usage) {
+            const d = Number(s?.delta_context) || 0;
+            stepDeltaByTurn.set(ti, (stepDeltaByTurn.get(ti) || 0) + Math.max(0, d));
+          }
+        }
+
+        const topTurns = (Array.isArray(data?.turns) ? data.turns : [])
+          .map((tr) => {
+            const ti = tr.turn_index;
+            const stepDelta = stepDeltaByTurn.get(ti);
+            const fallbackNew = (Number(tr.uncached_input_tokens) || 0) + (Number(tr.output_tokens) || 0);
+            const contextDelta = stepDelta !== undefined ? stepDelta : fallbackNew;
+            return {
+              turn_index: ti,
+              step_count: Number(tr.step_count) || stepCountByTurn.get(ti) || 0,
+              context_delta: contextDelta,
+              cum_tokens: Number(tr.total_tokens) || 0,
+              text: String(tr.text || '—'),
+            };
+          })
+          .filter((tr) => tr.context_delta > 0)
+          .sort((a, b) => (b.context_delta - a.context_delta) || (b.cum_tokens - a.cum_tokens))
+          .slice(0, 3);
+
+        const shortHint = zoneInfo?.zone === 'red'
+          ? (isEn ? 'Start new chat' : 'Mở phiên mới')
+          : (zoneInfo?.zone === 'yellow' ? (isEn ? 'Nearing limit' : 'Sắp tới hạn') : (isEn ? 'Healthy' : 'Còn thoáng'));
+
+        return {
+          usedPctLabel,
+          curr,
+          win,
+          cacheHitPct,
+          hasCacheUsage,
+          optScore,
+          missCount,
+          missReloaded,
+          shortHint,
+          bar: {
+            basePct,
+            growthPct,
+            freePct,
+            warnPct: Math.min(100, ((Number(zoneInfo?.effWarn) || 0) / win) * 100),
+            critPct: Math.min(100, ((Number(zoneInfo?.effCrit) || 0) / win) * 100),
+          },
+          breakdownRows,
+          topTurns,
+        };
+      }
+
+      function formatModelBadge(data) {
+        const activeModel = data?.last_model || data?.primary_model || 'unknown';
+        const distinctModels = Array.from(new Set(
+          (Array.isArray(data?.models) ? data.models.map((m) => m.model) : [])
+            .concat([data?.primary_model, activeModel])
+            .filter((m) => m && m !== 'unknown'),
+        ));
+        const otherModels = distinctModels.filter((m) => m !== activeModel);
+        const extraCount = otherModels.length;
+        return {
+          text: extraCount > 0 ? `${activeModel} (+${extraCount})` : activeModel,
+          title: extraCount > 0 ? `${[...otherModels, activeModel].join(' → ')}` : activeModel,
+        };
+      }
+
+      function showBanner(kind, text) {
+        lastSig = '';
+        appView.hidden = true;
+        stateBanner.hidden = false;
+        modelBadge.textContent = '—';
+        modelBadge.title = '';
+        liveDot.className = 'pulse-dot';
+        stateBanner.innerHTML = `<div class="status-banner ${esc(kind)}">${esc(text)}</div>`;
+      }
+
+      function renderSessionHeaderHtml(data, extraHtml = '') {
+        const isEn = typeof uiLang === 'string' && uiLang === 'en';
+        const shortId = `#${String(data.session_id || '').slice(0, 8)}`;
+        const isFallbackTitle = data.title_source !== 'api';
+        const titleTip = isFallbackTitle
+          ? `${data.title} (${shortId} · ${isEn ? 'First prompt' : 'Câu mở đầu'})`
+          : `${data.title} (${shortId} · Antigravity)`;
+        return `
+          <span class="session-name" title="${esc(titleTip)}">${esc(data.title)}</span>
+          ${isFallbackTitle ? `<span class="session-id mono" title="${isEn ? 'Short session ID' : 'Mã phiên rút gọn'}">${esc(shortId)}</span>` : ''}
+          ${extraHtml}
+        `;
+      }
+
+      function renderStatusCard(data) {
+        const t = data.totals || {};
+        const opt = data.optimum || {};
+        const zoneInfo = getEffectiveZoneState(data);
+        const optTone = optStateTone(opt.state);
+        const pct = Math.max(0, Number(data.ctx_window_pct) || 0);
+        const pctLabel = fmtPctUsed(pct);
+        const r = 34;
+        const circ = 2 * Math.PI * r;
+        const clampedPct = Math.min(100, pct);
+        const dashOffset = circ * (1 - clampedPct / 100);
+
+        liveDot.className = `pulse-dot ${esc(zoneInfo.zone)}`;
+        const modelInfo = formatModelBadge(data);
+        modelBadge.textContent = modelInfo.text;
+        modelBadge.title = modelInfo.title;
+
+        statusHeader.innerHTML = renderSessionHeaderHtml(data);
+
+        const isEn = typeof uiLang === 'string' && uiLang === 'en';
+        statusRing.setAttribute('aria-label', `${pctLabel} ${isEn ? 'context' : 'ngữ cảnh'}`);
+        statusRing.innerHTML = `
+          <svg viewBox="0 0 84 84">
+            <circle class="ring-track" cx="42" cy="42" r="${esc(r)}"></circle>
+            <circle class="ring-fill ${esc(zoneInfo.zone)}" cx="42" cy="42" r="${esc(r)}"
+              stroke-dasharray="${esc(circ.toFixed(2))}"
+              stroke-dashoffset="${esc(dashOffset.toFixed(2))}"></circle>
+          </svg>
+          <div class="ring-label">
+            <span>${esc(pctLabel)}</span>
+            <span class="ring-sub">${isEn ? 'cap' : 'trần'} ${esc(fmtTok(data.context_window))}</span>
+          </div>
+        `;
+
+        const optTitle = zoneInfo.isCustom ? (isEn ? 'Calculated from config.json thresholds' : 'Tính theo ngưỡng config.json') : '';
+        statusHeroInfo.innerHTML = `
+          <div class="hero-badges">
+            <span class="pill ${esc(zoneInfo.zone)}">${esc(zoneInfo.label)}</span>
+            <span id="idleBadge" class="pill" hidden></span>
+            <span class="pill ${esc(optTone)}" title="${esc(optTitle)}">${isEn ? 'Health:' : 'Sức khỏe:'} ${esc(opt.score ?? 100)}/100${!isEn && opt.label ? ` · ${esc(opt.label)}` : ''}</span>
+          </div>
+          <div class="ctx-headline">${esc(fmtTok(t.current_context))} / ${esc(fmtTok(data.context_window))}</div>
+          <div class="ctx-split">
+            <span>${isEn ? 'Base Context (Step 1):' : 'Nền mặc định (Step 1):'} <strong>${esc(fmtTok(t.base_context))}</strong></span>
+            <span>${isEn ? 'Growth:' : 'Phát sinh:'} <strong>${esc((Number(t.session_growth) || 0) >= 0 ? `+${fmtTok(t.session_growth)}` : fmtTok(t.session_growth))}</strong></span>
+          </div>
+        `;
+
+        const customTagHtml = zoneInfo.isCustom ? `<span class="diag-chip accent">${isEn ? 'Custom thresholds' : 'Ngưỡng tùy chỉnh'}</span>` : '';
+        const missCount = Number(data.cache_miss_count) || 0;
+        const missReloaded = Number(data.tokens_reloaded_by_miss) || 0;
+        const modelSwitches = Number(data.model_switch_count) || 0;
+        const missEvents = Array.isArray(data.cache_miss_events) ? data.cache_miss_events : [];
+        const recentMisses = missEvents.slice(-5);
+        const hiddenMisses = missEvents.length - recentMisses.length;
+        const missTip = (hiddenMisses > 0 ? `(+${hiddenMisses} ${isEn ? 'earlier' : 'lần trước đó'}) | ` : '') +
+          recentMisses.map((e) => `#${e.step_index}: ${e.label} (${fmtTok(e.reloaded_tokens)})`).join(' | ');
+        const missChipHtml = missCount > 0
+          ? `<span class="diag-chip yellow" title="${esc(missTip)}"><i class="dot yellow"></i>${isEn ? `Cache misses: ${esc(missCount)}x` : `Gãy cache: ${esc(missCount)} lần`} (${esc(fmtTok(missReloaded))} tok)</span>`
+          : '';
+        const switchChipHtml = modelSwitches > 0
+          ? `<span class="diag-chip yellow" title="${isEn ? 'Switching models mid-session resets KV cache' : 'Đổi model giữa phiên làm reset KV cache'}"><i class="dot yellow"></i>${isEn ? `Model switches: ${esc(modelSwitches)}x` : `Đổi model: ${esc(modelSwitches)} lần`}</span>`
+          : '';
+        const reasonHtml = !isEn && !zoneInfo.isCustom && opt.reason
+          ? `<div class="advice-diag">${esc(opt.reason)}</div>`
+          : '';
+
+        statusBody.innerHTML = `
+          <div class="metrics-grid">
+            <div class="metric-box">
+              <div class="metric-k">Cache Hit Rate</div>
+              <div class="metric-v">${esc(t.cache_hit_pct ?? 0)}%</div>
+              <div class="metric-note">${isEn ? 'Saved' : 'Tiết kiệm'} ${esc(fmtTok(t.tokens_saved_by_cache))} tok${missCount > 0 ? ` · ${isEn ? 'Reloaded' : 'Nạp lại'} ${esc(fmtTok(missReloaded))}` : ''}</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-k">${isEn ? 'Session Activity' : 'Hoạt động phiên'}</div>
+              <div class="metric-v">${esc(data.user_turn_count)} ${isEn ? 'turns' : 'lượt'} · ${esc(data.model_step_count)} ${isEn ? 'steps' : 'bước'}</div>
+              <div class="metric-note">${esc(data.tool_call_count)} tools${esc(data.error_count > 0 ? ` · ${data.error_count} ${isEn ? 'errors' : 'lỗi'}` : '')}</div>
+            </div>
+          </div>
+          <div class="advice-box ${esc(zoneInfo.zone)}">
+            <div class="advice-main">${esc(zoneInfo.advice)}</div>
+            <div class="diag-chips">
+              <span class="diag-chip yellow"><i class="dot yellow"></i>${isEn ? 'Warn ≥' : 'Cảnh báo ≥'} ${esc(fmtTok(zoneInfo.effWarn))}</span>
+              <span class="diag-chip red"><i class="dot red"></i>${isEn ? 'Overload ≥' : 'Quá tải ≥'} ${esc(fmtTok(zoneInfo.effCrit))}</span>
+              ${missChipHtml}
+              ${switchChipHtml}
+              ${customTagHtml}
+            </div>
+            ${reasonHtml}
+            <div id="idleHint" class="idle-hint" hidden></div>
+          </div>
+        `;
+      }
+
+      function renderCompactView(data) {
+        const t = data.totals || {};
+        const opt = data.optimum || {};
+        const zoneInfo = getEffectiveZoneState(data);
+        const modelInfo = formatModelBadge(data);
+        const m = buildCompactModel(data, zoneInfo);
+
+        const isEn = typeof uiLang === 'string' && uiLang === 'en';
+        const turnsCount = Number(data.user_turn_count) || 0;
+        const stepsCount = Number(data.model_step_count) || 0;
+        const toolsCount = Number(data.tool_call_count) || 0;
+        compactHeader.innerHTML = renderSessionHeaderHtml(data);
+        compactMetaBar.innerHTML = `
+          <span class="pill model-pill" title="${esc(modelInfo.title)}">${esc(modelInfo.text)}</span>
+          <span class="pill ${esc(zoneInfo.zone)}">${esc(zoneInfo.label)}</span>
+          <span id="compactIdleBadge" class="pill" hidden></span>
+          <div class="compact-activity">${esc(turnsCount)} ${isEn ? 'turns' : 'lượt'} · ${esc(stepsCount)} ${isEn ? 'steps' : 'bước'} · ${esc(toolsCount)} tools</div>
+        `;
+
+        const warnMarkHtml = m.bar.warnPct > 0 && m.bar.warnPct < 100
+          ? `<span class="ctx-bar-mark" style="left:${esc(m.bar.warnPct.toFixed(1))}%;background:var(--warn)" title="${isEn ? 'Warn ≥' : 'Cảnh báo ≥'} ${esc(fmtTok(zoneInfo.effWarn))}"></span>`
+          : '';
+        const critMarkHtml = m.bar.critPct > 0 && m.bar.critPct < 100
+          ? `<span class="ctx-bar-mark" style="left:${esc(m.bar.critPct.toFixed(1))}%;background:var(--err)" title="${isEn ? 'Overload ≥' : 'Quá tải ≥'} ${esc(fmtTok(zoneInfo.effCrit))}"></span>`
+          : '';
+        const cacheSub = `${isEn ? 'Saved' : 'Tiết kiệm'} ${fmtTok(t.tokens_saved_by_cache)} tok` + (m.missCount > 0 ? ` · ${isEn ? 'Reloaded' : 'Nạp lại'} ${fmtTok(m.missReloaded)}` : '');
+        const healthTip = !isEn && !zoneInfo.isCustom && opt.reason ? opt.reason : (zoneInfo.isCustom ? (isEn ? 'Custom thresholds active' : 'Đang dùng ngưỡng tùy chỉnh') : '');
+        const thresholdTip = `${isEn ? 'Warn' : 'Cảnh báo'} ${fmtTok(zoneInfo.effWarn)} · ${isEn ? 'Overload' : 'Quá tải'} ${fmtTok(zoneInfo.effCrit)}`;
+        const statsTip = [cacheSub, !isEn ? (opt.label || '') : '', healthTip, thresholdTip].filter(Boolean).join(' · ');
+
+        compactBar.innerHTML = `
+          <div class="ctx-bar-head">
+            <span class="mono"><strong>${esc(fmtTok(m.curr))}</strong> / ${esc(fmtTok(m.win))} (${esc(m.usedPctLabel)})</span>
+            <span class="ctx-bar-stats" title="${esc(statsTip)}">Cache ${esc(m.hasCacheUsage ? `${m.cacheHitPct}%` : '—')} · ${isEn ? 'Health' : 'Khỏe'} ${esc(m.optScore)}/100</span>
+          </div>
+          <div class="ctx-bar-track" role="img" aria-label="${isEn ? 'Context usage' : 'Thanh ngữ cảnh'} ${esc(m.usedPctLabel)}" title="${esc(thresholdTip)}">
+            <div class="ctx-bar-seg base" style="width:${esc(m.bar.basePct.toFixed(2))}%"></div>
+            <div class="ctx-bar-seg growth" style="width:${esc(m.bar.growthPct.toFixed(2))}%"></div>
+            ${warnMarkHtml}
+            ${critMarkHtml}
+          </div>
+        `;
+
+        const bdHtml = m.breakdownRows.map((row) => `
+          <tr class="${row.warn ? 'warn' : ''}"${row.title ? ` title="${esc(row.title)}"` : ''}>
+            <td><span class="bd-label"><i class="bd-swatch" style="background:${esc(row.swatch)}"></i>${esc(row.label)}</span></td>
+            <td class="num">${esc(row.value)}</td>
+            <td class="pct">${esc(row.pctText)}</td>
+          </tr>
+        `).join('');
+
+        const turnsHtml = m.topTurns.length > 0
+          ? m.topTurns.map((tr) => {
+              const stepInfo = tr.step_count > 1 ? ` (${tr.step_count} ${isEn ? 'steps' : 'bước'})` : '';
+              const deltaTxt = tr.context_delta > 0 ? `+${fmtTok(tr.context_delta)}` : '0';
+              const tip = (isEn
+                ? `Turn #${tr.turn_index}${stepInfo}: +${fmtTok(tr.context_delta)} context growth`
+                : `Lượt #${tr.turn_index}${stepInfo}: tăng +${fmtTok(tr.context_delta)} vào ngữ cảnh`) +
+                (tr.cum_tokens > 0 ? ` · ${isEn ? 'Cumulative' : 'Lũy kế xử lý'} ${fmtTok(tr.cum_tokens)} tok` : '') +
+                ` — ${tr.text}`;
+              return `
+                <div class="top-turn-row" title="${esc(tip)}">
+                  <span class="text-ellipsis"><strong class="mono">#${esc(tr.turn_index)}</strong> ${esc(tr.text)}</span>
+                  <span class="mono" style="flex-shrink:0">${esc(deltaTxt)}</span>
+                </div>
+              `;
+            }).join('')
+          : `<div class="preview-txt">${isEn ? 'No metered turns yet.' : 'Chưa có lượt hỏi nào tiêu thụ token.'}</div>`;
+
+        compactCols.innerHTML = `
+          <div class="compact-col-left">
+            <table class="bd-table">
+              <thead><tr><th>${isEn ? 'Item' : 'Hạng mục'}</th><th class="num">Tokens</th><th class="pct">%</th></tr></thead>
+              <tbody>${bdHtml}</tbody>
+            </table>
+          </div>
+          <div class="compact-col-right">
+            <div class="compact-sec-title">${isEn ? 'Top Context Growth Turns' : 'Lượt phình ngữ cảnh (Top 3)'}</div>
+            <div class="top-turns">${turnsHtml}</div>
+          </div>
+        `;
+
+        compactFooterHint.className = `compact-footer-hint ${zoneInfo.zone === 'green' ? '' : esc(zoneInfo.zone)}`.trim();
+        compactFooterHint.textContent = m.shortHint;
+        compactFooterHint.title = zoneInfo.advice || '';
+      }
+
+      function renderChart(data) {
+        const isEn = typeof uiLang === 'string' && uiLang === 'en';
+        const zoneInfo = getEffectiveZoneState(data);
+        const tokenSteps = (data.steps || []).filter((s) => s.has_usage);
+        const trend = data.token_trend || {};
+        const trendEnMap = { up_fast: 'Rising fast', up: 'Rising', down: 'Decreasing', flat: 'Stable' };
+        const trendLbl = isEn
+          ? (tokenSteps.length < 4 ? 'Not enough steps' : (trendEnMap[trend.trend_state] || 'Stable'))
+          : (trend.trend_label || '—');
+        trendBadge.textContent = isEn
+          ? `Trend: ${trendLbl} · Avg ${fmtTok(trend.mean_tokens || 0)}/step`
+          : `Xu hướng: ${trendLbl} · TB ${fmtTok(trend.mean_tokens || 0)}/bước`;
+
+        if (tokenSteps.length === 0) {
+          chartSvgHost.innerHTML = `<div class="preview-txt">${isEn ? 'No metered steps yet.' : 'Chưa có bước nào ghi nhận token.'}</div>`;
+          chartTip.textContent = isEn ? 'Send your first prompt to render the token growth chart.' : 'Gửi câu hỏi đầu tiên để vẽ biểu đồ tăng trưởng token.';
+          return;
+        }
+
+        const W = 360;
+        const H = 156;
+        const padL = 46;
+        const padR = 8;
+        const padT = 10;
+        const padB = 22;
+        const plotW = W - padL - padR;
+        const plotH = H - padT - padB;
+
+        const maxBar = Math.max(
+          ...tokenSteps.map((s) => (Number(s.input_tokens) || 0) + (Number(s.output_tokens) || 0)),
+          zoneInfo.effWarn,
+          1,
+        );
+        const slotW = plotW / tokenSteps.length;
+        const barW = Math.max(1.5, Math.min(22, slotW * 0.68));
+
+        const yFor = (val) => padT + plotH - (Math.max(0, val) / maxBar) * plotH;
+
+        const yMid = yFor(maxBar / 2).toFixed(1);
+        const warnY = yFor(zoneInfo.effWarn);
+        const critY = yFor(zoneInfo.effCrit);
+
+        const barsHtml = tokenSteps.map((s, idx) => {
+          const cached = Number(s.cached_tokens) || 0;
+          const uncached = Number(s.uncached_input_tokens) || 0;
+          const out = Number(s.output_tokens) || 0;
+          const x = padL + idx * slotW + (slotW - barW) / 2;
+
+          const hCache = (cached / maxBar) * plotH;
+          const hNew = (uncached / maxBar) * plotH;
+          const hOut = (out / maxBar) * plotH;
+
+          const yCache = padT + plotH - hCache;
+          const yNew = yCache - hNew;
+          const yOut = yNew - hOut;
+
+          const slotX = padL + idx * slotW;
+          const warnNote = s.cache_miss
+            ? ` · ⚠ Mất cache: ${s.cache_miss_label}`
+            : (s.model_switched ? ` · ⚠ Đổi model` : '');
+          return `
+            <g class="bar-col" data-step-idx="${esc(s.step_index)}" tabindex="0" role="button" aria-label="${esc(`Bước #${s.step_index}`)}">
+              <title>${esc(`Bước #${s.step_index} · Ngữ cảnh ${fmtTok(s.input_tokens)} · Mới ${fmtTok(uncached)} · Cache ${fmtTok(cached)} · Out ${fmtTok(out)}${warnNote}`)}</title>
+              <rect x="${esc(slotX.toFixed(1))}" y="${esc(padT)}" width="${esc(slotW.toFixed(1))}" height="${esc(plotH.toFixed(1))}" fill="transparent"></rect>
+              <rect x="${esc(x.toFixed(1))}" y="${esc(yCache.toFixed(1))}" width="${esc(barW.toFixed(1))}" height="${esc(Math.max(0, hCache).toFixed(1))}" fill="var(--tok-cache)"></rect>
+              <rect x="${esc(x.toFixed(1))}" y="${esc(yNew.toFixed(1))}" width="${esc(barW.toFixed(1))}" height="${esc(Math.max(0, hNew).toFixed(1))}" fill="var(--tok-new)"></rect>
+              <rect x="${esc(x.toFixed(1))}" y="${esc(yOut.toFixed(1))}" width="${esc(barW.toFixed(1))}" height="${esc(Math.max(0, hOut).toFixed(1))}" fill="var(--tok-out)"></rect>
+            </g>
+          `;
+        }).join('');
+
+        const linePts = tokenSteps.map((s, idx) => {
+          const cx = padL + idx * slotW + slotW / 2;
+          const cy = yFor(Number(s.input_tokens) || 0);
+          return `${cx.toFixed(1)},${cy.toFixed(1)}`;
+        }).join(' ');
+
+        const warnLineHtml = zoneInfo.effWarn <= maxBar
+          ? `<line x1="${esc(padL)}" y1="${esc(warnY.toFixed(1))}" x2="${esc(W - padR)}" y2="${esc(warnY.toFixed(1))}" stroke="var(--warn)" stroke-dasharray="3 3" stroke-width="1"></line>`
+          : '';
+        const critLineHtml = zoneInfo.effCrit <= maxBar
+          ? `<line x1="${esc(padL)}" y1="${esc(critY.toFixed(1))}" x2="${esc(W - padR)}" y2="${esc(critY.toFixed(1))}" stroke="var(--err)" stroke-dasharray="3 3" stroke-width="1"></line>`
+          : '';
+
+        const ctxMarkerHtml = tokenSteps.length === 1
+          ? `<circle cx="${esc((padL + slotW / 2).toFixed(1))}" cy="${esc(yFor(Number(tokenSteps[0].input_tokens) || 0).toFixed(1))}" r="2.8" fill="var(--line-ctx)"></circle>`
+          : `<polyline fill="none" stroke="var(--line-ctx)" stroke-width="1.6" points="${esc(linePts)}"></polyline>`;
+
+        chartSvgHost.innerHTML = `
+          <svg viewBox="0 0 ${esc(W)} ${esc(H)}" role="group" aria-label="Biểu đồ token theo bước">
+            <line x1="${esc(padL)}" y1="${esc(padT)}" x2="${esc(W - padR)}" y2="${esc(padT)}" stroke="var(--border)" stroke-width="0.8"></line>
+            <line x1="${esc(padL)}" y1="${esc(yMid)}" x2="${esc(W - padR)}" y2="${esc(yMid)}" stroke="var(--border)" stroke-width="0.8"></line>
+            <line x1="${esc(padL)}" y1="${esc(padT + plotH)}" x2="${esc(W - padR)}" y2="${esc(padT + plotH)}" stroke="var(--border)" stroke-width="1"></line>
+            ${warnLineHtml}
+            ${critLineHtml}
+            <text x="2" y="${esc(padT + 10)}" fill="var(--dim)" font-size="11" font-family="ui-monospace,Consolas,monospace">${esc(fmtTok(maxBar))}</text>
+            <text x="2" y="${esc(Number(yMid) + 4)}" fill="var(--dim)" font-size="11" font-family="ui-monospace,Consolas,monospace">${esc(fmtTok(maxBar / 2))}</text>
+            <text x="2" y="${esc(padT + plotH)}" fill="var(--dim)" font-size="11" font-family="ui-monospace,Consolas,monospace">0</text>
+            ${barsHtml}
+            ${ctxMarkerHtml}
+            <text x="${esc(padL)}" y="${esc(H - 4)}" fill="var(--dim)" font-size="11">#${esc(tokenSteps[0].step_index)}</text>
+            <text x="${esc(W - padR)}" y="${esc(H - 4)}" text-anchor="end" fill="var(--dim)" font-size="11">#${esc(tokenSteps[tokenSteps.length - 1].step_index)}</text>
+          </svg>
+        `;
+      }
+
+      function renderTabContent(data, preserveScroll = true) {
+        const prevScroll = preserveScroll ? tabPanel.scrollTop : 0;
+        const btns = tabsBar.querySelectorAll('.tab-btn');
+        for (const btn of btns) {
+          btn.classList.toggle('active', btn.dataset.tab === activeTab);
+        }
+
+        const isEn = typeof uiLang === 'string' && uiLang === 'en';
+        const missCauseEn = (s) => {
+          if (s.cache_miss_cause === 'model_switch') return `Model switch (${s.prev_model} → ${s.model})`;
+          if (s.cache_miss_cause === 'context_reset') return 'After /compact or context reset';
+          if (s.cache_miss_cause === 'idle_timeout') return 'Idle timeout (TTL expired)';
+          return 'Prefix / tool / MCP changed';
+        };
+        if (activeTab === 'steps') {
+          const steps = data.steps || [];
+          if (steps.length === 0) {
+            tabPanel.innerHTML = `<div class="preview-txt">${isEn ? 'No model steps yet.' : 'Chưa có bước xử lý model nào.'}</div>`;
+            return;
+          }
+          tabPanel.innerHTML = steps.map((s) => {
+            const deltaStr = s.delta_context >= 0 ? `+${fmtTok(s.delta_context)}` : fmtTok(s.delta_context);
+            const hl = highlightedStepIdx === s.step_index ? 'highlight' : '';
+            const toolsHtml = (s.tool_details || []).map((td) => (
+              `<span class="tag">${esc(td.name)}${esc(td.summary ? ': ' + td.summary : '')}</span>`
+            )).join('');
+            const warnTagHtml = s.cache_miss
+              ? `<span class="tag tag-warn">${isEn ? `⚠ Cache miss · ${esc(missCauseEn(s))}` : `⚠ Mất cache · ${esc(s.cache_miss_label)}`}</span>`
+              : (s.model_switched ? `<span class="tag tag-warn">${isEn ? `⚠ Model switch (${esc(s.prev_model)} → ${esc(s.model)})` : `⚠ Đổi model (${esc(s.prev_model)} → ${esc(s.model)})`}</span>` : '');
+            const allTagsHtml = warnTagHtml + toolsHtml;
+            const errHtml = s.error ? `<div class="err-txt">${isEn ? 'Error:' : 'Lỗi:'} ${esc(s.error)}</div>` : '';
+            return `
+              <div id="step-row-${esc(s.step_index)}" class="item-card ${esc(hl)}">
+                <div class="item-head">
+                  <span class="mono">${isEn ? 'Step' : 'Bước'} #${esc(s.step_index)} · ${isEn ? 'Turn' : 'Lượt'} ${esc(s.turn_index || '—')}</span>
+                  <span class="mono">${esc(s.has_usage ? fmtTok(s.input_tokens) + ' (' + deltaStr + ')' : (isEn ? 'Unmetered' : 'Chưa đo token'))}</span>
+                </div>
+                <div class="item-meta">
+                  <span>${esc(s.model)}</span>
+                  <span>${isEn ? 'New:' : 'Mới:'} ${esc(fmtTok(s.uncached_input_tokens))}</span>
+                  <span>Cache: ${esc(fmtTok(s.cached_tokens))} (${esc(s.cache_hit_rate)}%)</span>
+                  <span>Out: ${esc(fmtTok(s.output_tokens))}</span>
+                  <span>${esc(fmtTime(s.timestamp))}</span>
+                </div>
+                ${s.preview ? `<div class="preview-txt">${esc(s.preview)}</div>` : ''}
+                ${allTagsHtml ? `<div class="tags">${allTagsHtml}</div>` : ''}
+                ${errHtml}
+              </div>
+            `;
+          }).join('');
+          tabPanel.scrollTop = prevScroll;
+          return;
+        }
+
+        if (activeTab === 'turns') {
+          const turns = data.turns || [];
+          if (turns.length === 0) {
+            tabPanel.innerHTML = `<div class="preview-txt">${isEn ? 'No user turns recorded yet.' : 'Chưa ghi nhận lượt hỏi nào của bạn.'}</div>`;
+            return;
+          }
+          tabPanel.innerHTML = turns.map((tr) => `
+            <div class="item-card">
+              <div class="item-head">
+                <span class="mono">${isEn ? 'Turn' : 'Lượt'} #${esc(tr.turn_index)} (${isEn ? 'Step' : 'Bước'} #${esc(tr.step_index)})</span>
+                <span class="mono">${esc(fmtTok(tr.total_tokens))} tok</span>
+              </div>
+              <div class="item-meta">
+                <span>${esc(tr.step_count)} ${isEn ? 'steps' : 'bước'}</span>
+                <span>${esc(tr.tool_calls)} tools</span>
+                <span>${isEn ? 'New:' : 'Mới:'} ${esc(fmtTok(tr.uncached_input_tokens))}</span>
+                <span>Cache: ${esc(fmtTok(tr.cached_tokens))}</span>
+                <span>Out: ${esc(fmtTok(tr.output_tokens))}</span>
+              </div>
+              <div class="preview-txt">${esc(tr.text || '—')}</div>
+            </div>
+          `).join('');
+          tabPanel.scrollTop = prevScroll;
+          return;
+        }
+
+        const tools = data.tools || [];
+        if (tools.length === 0) {
+          tabPanel.innerHTML = `<div class="preview-txt">${isEn ? 'No tools called in this session yet.' : 'Chưa có tool nào được gọi trong phiên này.'}</div>`;
+          return;
+        }
+        const maxCount = Math.max(...tools.map((x) => Number(x.count) || 0), 1);
+        tabPanel.innerHTML = tools.map((tl) => {
+          const wPct = Math.round(((Number(tl.count) || 0) / maxCount) * 100);
+          return `
+            <div class="item-card">
+              <div class="tool-row">
+                <span class="mono" style="min-width:110px">${esc(tl.name)}</span>
+                <div class="tool-bar-bg"><div class="tool-bar-fill" style="width:${esc(wPct)}%"></div></div>
+                <span class="mono">${esc(tl.count)}</span>
+              </div>
+            </div>
+          `;
+        }).join('');
+        tabPanel.scrollTop = prevScroll;
+      }
+
+      function renderSettings(data) {
+        const isEn = typeof uiLang === 'string' && uiLang === 'en';
+        const zoneInfo = getEffectiveZoneState(data);
+        const cfgWarn = Number(data.config_perf_warn || data.perf_warn || 150_000);
+        const cfgCrit = Number(data.config_perf_crit || data.perf_crit || 300_000);
+        const capMax = Math.round(Number(data.context_window || 1_000_000) * 0.9);
+        const capNote = capMax < cfgCrit
+          ? (isEn ? ` (90% model safety cap = ${fmtTok(capMax)})` : ` (trần an toàn 90% model = ${fmtTok(capMax)})`)
+          : '';
+        settingsMeta.textContent = isEn
+          ? `Defaults from config.json: Warn ≥ ${fmtTok(cfgWarn)}, Overload ≥ ${fmtTok(cfgCrit)}, model cap ${fmtTok(data.context_window)}${capNote}.` +
+            (zoneInfo.isCustom ? ` Active: Warn ≥ ${fmtTok(zoneInfo.effWarn)}, Overload ≥ ${fmtTok(zoneInfo.effCrit)}.` : '')
+          : `Mặc định từ config.json: Cảnh báo ≥ ${fmtTok(cfgWarn)}, Quá tải ≥ ${fmtTok(cfgCrit)}, ` +
+            `trần model ${fmtTok(data.context_window)}${capNote}.` +
+            (zoneInfo.isCustom ? ` Đang áp dụng: Cảnh báo ≥ ${fmtTok(zoneInfo.effWarn)}, Quá tải ≥ ${fmtTok(zoneInfo.effCrit)}.` : '');
+
+        const editing = document.activeElement === inpPerfWarn || document.activeElement === inpPerfCrit;
+        if (!editing) {
+          inpPerfWarn.value = String(customThresholds ? customThresholds.perfWarn : cfgWarn);
+          inpPerfCrit.value = String(customThresholds ? customThresholds.perfCrit : cfgCrit);
+        }
+      }
+
+      function renderAll(data) {
+        if (!userSavedLang && data && data.default_lang) {
+          const nextDefault = normalizeLang(data.default_lang, 'vi');
+          if (nextDefault !== uiLang) {
+            uiLang = nextDefault;
+            applyStaticI18n();
+          }
+        }
+        const isEn = typeof uiLang === 'string' && uiLang === 'en';
+        if (!data || typeof data !== 'object') {
+          showBanner('err', isEn ? 'Invalid response from Sidecar' : 'Phản hồi từ Sidecar không hợp lệ');
+          return;
+        }
+        if (data.error === 'no-conversation') {
+          showBanner('warn', isEn ? 'No active conversation detected' : 'Chưa nhận diện được phiên hội thoại');
+          return;
+        }
+        if (data.error === 'no-transcript') {
+          showBanner('warn', isEn ? 'No transcript.jsonl data for this session yet' : 'Phiên này chưa có dữ liệu transcript.jsonl');
+          return;
+        }
+        if (!data.ok) {
+          showBanner('err', `${isEn ? 'Failed to read session:' : 'Lỗi đọc phiên:'} ${data.message || data.error}`);
+          return;
+        }
+
+        const isNewSession = Boolean(currentData && currentData.session_id !== data.session_id);
+        if (isNewSession) {
+          highlightedStepIdx = null;
+          chartTip.textContent = isEn
+            ? 'Hover or click a bar to inspect and scroll to that step.'
+            : 'Chạm hoặc click một cột để xem và cuộn tới bước đó.';
+          resetCopyButton();
+          copyFeedback.hidden = true;
+          copyFallbackBox.hidden = true;
+        }
+
+        currentData = data;
+        stateBanner.hidden = true;
+        appView.hidden = false;
+
+        applyViewMode();
+        renderStatusCard(data);
+        renderCompactView(data);
+        updateIdleIndicator();
+        renderChart(data);
+        renderTabContent(data, !isNewSession);
+        renderSettings(data);
+        if (isNewSession && accHistory && accHistory.open) {
+          loadHistory();
+        }
+      }
+
+      function updateChartTip(stepIdx) {
+        if (!currentData) return;
+        const isEn = typeof uiLang === 'string' && uiLang === 'en';
+        const stepObj = (currentData.steps || []).find((s) => s.step_index === stepIdx);
+        if (stepObj) {
+          const warnTxt = stepObj.cache_miss
+            ? (isEn ? ` · ⚠ Cache miss (${stepObj.cache_miss_cause || 'prefix_changed'})` : ` · ⚠ Mất cache: ${stepObj.cache_miss_label}`)
+            : (stepObj.model_switched ? (isEn ? ' · ⚠ Model switch' : ' · ⚠ Đổi model') : '');
+          chartTip.textContent = isEn
+            ? `Step #${stepObj.step_index}: Context ${fmtTok(stepObj.input_tokens)} · New ${fmtTok(stepObj.uncached_input_tokens)} · Cache ${fmtTok(stepObj.cached_tokens)} · Out ${fmtTok(stepObj.output_tokens)}${warnTxt}`
+            : `Bước #${stepObj.step_index}: Ngữ cảnh ${fmtTok(stepObj.input_tokens)} · Mới ${fmtTok(stepObj.uncached_input_tokens)} · Cache ${fmtTok(stepObj.cached_tokens)} · Out ${fmtTok(stepObj.output_tokens)}${warnTxt}`;
+        }
+      }
+
+      function focusStepFromChart(stepIdx) {
+        if (!currentData || !Number.isFinite(stepIdx)) return;
+        updateChartTip(stepIdx);
+        activeTab = 'steps';
+        highlightedStepIdx = stepIdx;
+        accDetails.open = true;
+        renderTabContent(currentData, false);
+
+        const row = document.getElementById(`step-row-${stepIdx}`);
+        if (row && typeof row.scrollIntoView === 'function') {
+          row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      }
+
+      chartSvgHost.addEventListener('mouseover', (ev) => {
+        const col = ev.target && ev.target.closest ? ev.target.closest('.bar-col') : null;
+        if (!col) return;
+        const stepIdx = Number(col.dataset.stepIdx);
+        if (Number.isFinite(stepIdx)) updateChartTip(stepIdx);
+      });
+
+      chartSvgHost.addEventListener('click', (ev) => {
+        const col = ev.target && ev.target.closest ? ev.target.closest('.bar-col') : null;
+        if (!col) return;
+        focusStepFromChart(Number(col.dataset.stepIdx));
+      });
+
+      chartSvgHost.addEventListener('keydown', (ev) => {
+        if (ev.key !== 'Enter' && ev.key !== ' ') return;
+        const col = ev.target && ev.target.closest ? ev.target.closest('.bar-col') : null;
+        if (!col) return;
+        ev.preventDefault();
+        focusStepFromChart(Number(col.dataset.stepIdx));
+      });
+
+      tabsBar.addEventListener('click', (ev) => {
+        const btn = ev.target && ev.target.closest ? ev.target.closest('.tab-btn') : null;
+        if (!btn || !btn.dataset.tab || !currentData) return;
+        const changed = activeTab !== btn.dataset.tab;
+        activeTab = btn.dataset.tab;
+        renderTabContent(currentData, !changed);
+      });
+
+      btnCopyHandoff.addEventListener('click', () => {
+        if (!currentData) return;
+        copyText(buildHandoffPrompt());
+      });
+
+      btnCopyHandoffCompact.addEventListener('click', () => {
+        if (!currentData) return;
+        copyText(buildHandoffPrompt());
+      });
+
+      viewModeBar.addEventListener('click', (ev) => {
+        const btn = ev.target && ev.target.closest ? ev.target.closest('[data-view-mode]') : null;
+        if (!btn) return;
+        const nextMode = normalizeViewMode(btn.dataset.viewMode);
+        if (nextMode === viewMode) return;
+        viewMode = nextMode;
+        saveViewMode(viewMode);
+        applyViewMode();
+      });
+
+      btnGoDetail.addEventListener('click', () => {
+        viewMode = 'detail';
+        saveViewMode('detail');
+        applyViewMode();
+        accDetails.open = true;
+      });
+
+      btnApplyThresholds.addEventListener('click', () => {
+        const isEn = typeof uiLang === 'string' && uiLang === 'en';
+        const warn = Math.trunc(Number(inpPerfWarn.value));
+        const crit = Math.trunc(Number(inpPerfCrit.value));
+        if (!Number.isFinite(warn) || warn <= 0 || !Number.isFinite(crit) || crit < warn) {
+          settingsMsg.textContent = isEn
+            ? 'Invalid values: Warn > 0 and Overload ≥ Warn.'
+            : 'Giá trị không hợp lệ: Ngưỡng cảnh báo > 0 và Ngưỡng quá tải ≥ Ngưỡng cảnh báo.';
+          return;
+        }
+        const cfgWarn = Number(currentData?.config_perf_warn || currentData?.perf_warn || 150_000);
+        const cfgCrit = Number(currentData?.config_perf_crit || currentData?.perf_crit || 300_000);
+        if (warn === cfgWarn && crit === cfgCrit) {
+          customThresholds = null;
+          saveThresholds(null);
+          settingsMsg.textContent = isEn
+            ? `Using default thresholds (${fmtTok(warn)} / ${fmtTok(crit)}).`
+            : `Đang dùng đúng ngưỡng mặc định (${fmtTok(warn)} / ${fmtTok(crit)}).`;
+          if (currentData) renderAll(currentData);
+          return;
+        }
+        customThresholds = { perfWarn: warn, perfCrit: crit };
+        saveThresholds(customThresholds);
+        if (currentData) {
+          const eff = getEffectiveZoneState(currentData);
+          const capNote = eff.effCrit < crit || eff.effWarn < warn
+            ? (isEn ? ' (capped at 90% of model window)' : ' (đã giới hạn tối đa 90% trần model)')
+            : '';
+          settingsMsg.textContent = isEn
+            ? `Applied: Warn ≥ ${fmtTok(eff.effWarn)}, Overload ≥ ${fmtTok(eff.effCrit)}${capNote}.`
+            : `Đã áp dụng: Cảnh báo ≥ ${fmtTok(eff.effWarn)}, Quá tải ≥ ${fmtTok(eff.effCrit)}${capNote}.`;
+          renderAll(currentData);
+        } else {
+          settingsMsg.textContent = isEn
+            ? `Applied: Warn ≥ ${fmtTok(warn)}, Overload ≥ ${fmtTok(crit)}.`
+            : `Đã áp dụng: Cảnh báo ≥ ${fmtTok(warn)}, Quá tải ≥ ${fmtTok(crit)}.`;
+        }
+      });
+
+      btnResetThresholds.addEventListener('click', () => {
+        const isEn = typeof uiLang === 'string' && uiLang === 'en';
+        customThresholds = null;
+        saveThresholds(null);
+        settingsMsg.textContent = isEn
+          ? 'Restored default thresholds from config.json.'
+          : 'Đã khôi phục ngưỡng mặc định từ config.json.';
+        if (currentData) renderAll(currentData);
+      });
+
+      themeModeBar.addEventListener('click', (ev) => {
+        const btn = ev.target && ev.target.closest ? ev.target.closest('.seg-btn') : null;
+        const mode = btn && btn.dataset.themeMode;
+        if (mode !== 'auto' && mode !== 'light' && mode !== 'dark') return;
+        appearance.themeMode = mode;
+        saveAppearance(appearance);
+        syncThemeTone();
+      });
+
+      accentPresetBar.addEventListener('click', (ev) => {
+        const dot = ev.target && ev.target.closest ? ev.target.closest('.preset-dot') : null;
+        const preset = dot && dot.dataset.preset;
+        if (!preset || !Object.hasOwn(ACCENT_PRESETS, preset)) return;
+        appearance.preset = preset;
+        appearance.accentColor = '';
+        saveAppearance(appearance);
+        applyAppearanceStyles();
+      });
+
+      inpAccentColor.addEventListener('input', () => {
+        const hex = validHex(inpAccentColor.value);
+        if (!hex) return;
+        appearance.preset = 'custom';
+        appearance.accentColor = hex;
+        saveAppearance(appearance);
+        applyAppearanceStyles();
+      });
+
+      const bindChartColor = (inputEl, key) => {
+        inputEl.addEventListener('input', () => {
+          const hex = validHex(inputEl.value);
+          if (!hex) return;
+          appearance[key] = hex;
+          saveAppearance(appearance);
+          applyAppearanceStyles();
+        });
+      };
+      bindChartColor(inpColorCache, 'chartCache');
+      bindChartColor(inpColorNew, 'chartNew');
+      bindChartColor(inpColorOut, 'chartOut');
+
+      btnResetAppearance.addEventListener('click', () => {
+        appearance = defaultAppearance();
+        saveAppearance(appearance);
+        syncThemeTone();
+      });
+
+      function resetRefreshButton() {
+        const isEn = typeof uiLang === 'string' && uiLang === 'en';
+        clearTimeout(refreshResetTimer);
+        refreshResetTimer = null;
+        btnRefresh.classList.remove('is-loading', 'refreshed', 'refresh-err');
+        btnRefresh.innerHTML = REFRESH_BTN_DEFAULT_HTML;
+        const lbl = btnRefresh.querySelector ? btnRefresh.querySelector('.refresh-label') : null;
+        if (lbl) lbl.textContent = isEn ? 'Refresh' : 'Làm mới';
+        btnRefresh.title = isEn ? 'Refresh session data' : 'Làm mới dữ liệu phiên';
+        btnRefresh.disabled = false;
+      }
+
+      async function load(force = false) {
+        if (inFlightPromise) return inFlightPromise;
+        const conversationId = getConversationId();
+        if (!conversationId) {
+          lastSig = '';
+          renderAll({ ok: false, error: 'no-conversation' });
+          return false;
+        }
+        inFlightPromise = (async () => {
+          try {
+            const doFetch = getFetcher();
+            const res = await doFetch(`/api/session?conversationId=${encodeURIComponent(conversationId)}`);
+            if (!res || !res.ok) {
+              renderAll({ ok: false, error: 'http-error', message: `HTTP ${res ? res.status : 'UNKNOWN'}` });
+              return false;
+            }
+            const data = await res.json();
+            if (!data || typeof data !== 'object') {
+              renderAll({ ok: false, error: 'invalid-payload', message: 'Dữ liệu JSON trả về không hợp lệ.' });
+              return false;
+            }
+            const sig = JSON.stringify({ ...data, updated_at: '' });
+            if (force || sig !== lastSig) {
+              lastSig = sig;
+              renderAll(data);
+            }
+            return Boolean(data.ok);
+          } catch (err) {
+            renderAll({ ok: false, error: 'failed', message: err && err.message ? err.message : String(err) });
+            return false;
+          } finally {
+            inFlightPromise = null;
+          }
+        })();
+        return inFlightPromise;
+      }
+
+      let historyLimit = 8;
+      let historyReqSeq = 0;
+
+      function syncHistoryLimitButtons() {
+        if (!historyLimitBar) return;
+        for (const btn of historyLimitBar.querySelectorAll('[data-history-limit]')) {
+          const isActive = Number(btn.dataset.historyLimit) === historyLimit;
+          btn.classList.toggle('active', isActive);
+          btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+        }
+      }
+
+      function renderHistory(payload) {
+        if (!historySummary || !historyList) return;
+        const isEn = typeof uiLang === 'string' && uiLang === 'en';
+        if (!payload || !payload.ok) {
+          historySummary.innerHTML = '';
+          historyList.innerHTML = `<div class="preview-txt">${esc(payload?.message || (isEn ? 'Failed to load session history.' : 'Không tải được lịch sử phiên.'))}</div>`;
+          return;
+        }
+        const sessions = Array.isArray(payload.sessions) ? payload.sessions : [];
+        const s = payload.summary || {};
+        if (sessions.length === 0) {
+          historySummary.innerHTML = '';
+          historyList.innerHTML = `<div class="preview-txt">${isEn ? 'No metered sessions found in brain/.' : 'Chưa có phiên nào có dữ liệu token trong thư mục brain/.'}</div>`;
+          return;
+        }
+
+        const chips = [
+          `<span class="diag-chip">${isEn ? 'Avg Base Step 1:' : 'TB Nền Step 1:'} ${esc(fmtTok(s.avg_base_context || 0))}</span>`,
+          `<span class="diag-chip">${isEn ? 'Avg Peak:' : 'TB Peak:'} ${esc(fmtTok(s.avg_peak_context || 0))}</span>`,
+        ];
+        if (s.base_delta_pct !== null && s.base_delta_pct !== undefined && Number.isFinite(Number(s.base_delta_pct))) {
+          const d = Number(s.base_delta_pct);
+          const sign = d > 0 ? '+' : '';
+          const tone = d <= -10 ? 'green' : d >= 15 ? 'yellow' : '';
+          chips.push(
+            `<span class="diag-chip ${tone}">${isEn ? `Current base: ${sign}${d.toFixed(1)}% vs avg ${esc(String(s.prev_count || 0))} prev` : `Nền hiện tại: ${sign}${d.toFixed(1)}% vs TB ${esc(String(s.prev_count || 0))} phiên trước`}</span>`,
+          );
+        } else if (Number(s.prev_count || 0) > 0) {
+          chips.push(`<span class="diag-chip">${isEn ? 'Current session has no token data to compare' : 'Phiên hiện tại chưa có dữ liệu để so sánh'}</span>`);
+        } else {
+          chips.push(`<span class="diag-chip">${isEn ? 'No previous sessions to compare' : 'Chưa có phiên trước để so sánh'}</span>`);
+        }
+        historySummary.innerHTML = chips.join('');
+
+        const rows = sessions.map((item) => {
+          const curCls = item.is_current ? ' class="history-row-current"' : '';
+          const curTag = item.is_current ? `<span class="history-cur-tag">${isEn ? 'Current' : 'Hiện tại'}</span>` : '';
+          const zone = item.perf_zone === 'red' || item.perf_zone === 'yellow' ? item.perf_zone : 'green';
+          const shortTitle = item.title || `Session ${String(item.session_id || '').slice(0, 8)}`;
+          const missTxt = Number(item.cache_miss_count || 0) > 0 ? String(item.cache_miss_count) : '0';
+          const cacheTxt = Number(item.peak_context || 0) > 0 ? `${Math.round(Number(item.cache_hit_pct || 0))}%` : '—';
+          return `
+            <tr${curCls}>
+              <td class="history-title-cell" title="${esc(shortTitle)}">${curTag}${esc(shortTitle)}</td>
+              <td class="num">${esc(fmtTok(item.base_context || 0))}</td>
+              <td class="num"><span class="history-peak-cell"><i class="dot ${zone}"></i>${esc(fmtTok(item.peak_context || 0))}</span></td>
+              <td class="num">${esc(cacheTxt)}</td>
+              <td class="num">${esc(missTxt)}</td>
+            </tr>
+          `;
+        }).join('');
+
+        historyList.innerHTML = `
+          <table class="history-table">
+            <colgroup>
+              <col style="width:42%" />
+              <col style="width:16%" />
+              <col style="width:18%" />
+              <col style="width:13%" />
+              <col style="width:11%" />
+            </colgroup>
+            <thead>
+              <tr>
+                <th>${isEn ? 'Session' : 'Phiên'}</th>
+                <th class="num">${isEn ? 'Base' : 'Nền'}</th>
+                <th class="num">Peak</th>
+                <th class="num">Cache</th>
+                <th class="num">${isEn ? 'Miss' : 'Gãy'}</th>
+              </tr>
+            </thead>
+            <tbody>${rows}</tbody>
+          </table>
+        `;
+      }
+
+      async function loadHistory() {
+        if (!accHistory || !historyList) return;
+        const isEn = typeof uiLang === 'string' && uiLang === 'en';
+        const seq = ++historyReqSeq;
+        historyList.innerHTML = `<div class="preview-txt">${isEn ? 'Loading recent sessions...' : 'Đang tải lịch sử phiên...'}</div>`;
+        try {
+          const doFetch = getFetcher();
+          const cid = getConversationId();
+          const url = `/api/history?limit=${encodeURIComponent(String(historyLimit))}&conversationId=${encodeURIComponent(cid || '')}`;
+          const res = await doFetch(url);
+          if (seq !== historyReqSeq) return;
+          if (!res || !res.ok) {
+            renderHistory({ ok: false, message: `HTTP ${res ? res.status : 'UNKNOWN'}` });
+            return;
+          }
+          const data = await res.json();
+          if (seq !== historyReqSeq) return;
+          renderHistory(data);
+        } catch (err) {
+          if (seq !== historyReqSeq) return;
+          renderHistory({ ok: false, message: err && err.message ? err.message : String(err) });
+        }
+      }
+
+      if (accHistory) {
+        accHistory.addEventListener('toggle', () => {
+          if (accHistory.open) {
+            syncHistoryLimitButtons();
+            loadHistory();
+          }
+        });
+      }
+
+      if (historyLimitBar) {
+        historyLimitBar.addEventListener('click', (ev) => {
+          const btn = ev.target && ev.target.closest ? ev.target.closest('[data-history-limit]') : null;
+          if (!btn) return;
+          const next = Number(btn.dataset.historyLimit);
+          if (next !== 5 && next !== 8 && next !== 10) return;
+          if (next === historyLimit) return;
+          historyLimit = next;
+          syncHistoryLimitButtons();
+          if (accHistory && accHistory.open) loadHistory();
+        });
+      }
+
+      async function handleManualRefresh() {
+        if (manualRefreshing) return;
+        manualRefreshing = true;
+        resetRefreshButton();
+        btnRefresh.classList.add('is-loading');
+        btnRefresh.disabled = true;
+        const minSpinMs = 250;
+        const startedAt = Date.now();
+        let ok = false;
+        try {
+          if (inFlightPromise) {
+            await inFlightPromise;
+          }
+          ok = await load(true);
+          if (accHistory && accHistory.open) {
+            await loadHistory();
+          }
+          const remaining = Math.max(0, minSpinMs - (Date.now() - startedAt));
+          if (remaining > 0) {
+            await new Promise((resolve) => setTimeout(resolve, remaining));
+          }
+        } finally {
+          btnRefresh.classList.remove('is-loading');
+          btnRefresh.disabled = false;
+          manualRefreshing = false;
+        }
+
+        const isEn = typeof uiLang === 'string' && uiLang === 'en';
+        const timeLabel = new Date().toLocaleTimeString(isEn ? 'en-US' : 'vi-VN', { hour12: false });
+        btnRefresh.title = isEn
+          ? (ok ? `Updated at ${timeLabel}` : `Refresh failed at ${timeLabel}`)
+          : (ok ? `Cập nhật lúc ${timeLabel}` : `Lỗi làm mới lúc ${timeLabel}`);
+        if (ok) {
+          btnRefresh.classList.add('refreshed');
+          btnRefresh.innerHTML = isEn
+            ? '<span aria-hidden="true">✓</span><span class="refresh-label">Updated</span>'
+            : '<span aria-hidden="true">✓</span><span class="refresh-label">Đã mới</span>';
+          refreshResetTimer = setTimeout(resetRefreshButton, 1500);
+        } else {
+          btnRefresh.classList.add('refresh-err');
+          btnRefresh.innerHTML = isEn
+            ? '<span aria-hidden="true">!</span><span class="refresh-label">Error</span>'
+            : '<span aria-hidden="true">!</span><span class="refresh-label">Lỗi</span>';
+          refreshResetTimer = setTimeout(resetRefreshButton, 2000);
+        }
+      }
+
+      if (langBar) {
+        langBar.addEventListener('click', (ev) => {
+          const btn = ev.target && ev.target.closest ? ev.target.closest('[data-lang]') : null;
+          if (!btn) return;
+          const next = normalizeLang(btn.dataset.lang, uiLang);
+          if (next === uiLang) return;
+          uiLang = next;
+          userSavedLang = next;
+          saveLang(next);
+          applyStaticI18n();
+          if (currentData && currentData.ok) renderAll(currentData);
+          if (accHistory && accHistory.open) loadHistory();
+        });
+      }
+
+      if (handoffPresetBar) {
+        handoffPresetBar.addEventListener('click', (ev) => {
+          const btn = ev.target && ev.target.closest ? ev.target.closest('[data-handoff-preset]') : null;
+          if (!btn) return;
+          const p = btn.dataset.handoffPreset;
+          if (p !== 'universal' && p !== 'file' && p !== 'custom') return;
+          handoffConfig = normalizeHandoffConfig({ ...handoffConfig, preset: p });
+          saveHandoffConfig(handoffConfig);
+          syncHandoffSettingsUi();
+        });
+      }
+
+      if (inpHandoffCustom) {
+        inpHandoffCustom.addEventListener('input', () => {
+          handoffConfig = normalizeHandoffConfig({ ...handoffConfig, custom: inpHandoffCustom.value });
+          saveHandoffConfig(handoffConfig);
+        });
+      }
+
+      if (btnResetHandoff) {
+        btnResetHandoff.addEventListener('click', () => {
+          handoffConfig = { preset: 'universal', custom: '' };
+          saveHandoffConfig(handoffConfig);
+          syncHandoffSettingsUi();
+        });
+      }
+
+      applyViewMode();
+      applyStaticI18n();
+      syncThemeTone();
+      if (window.matchMedia) {
+        const mq = window.matchMedia('(prefers-color-scheme: dark)');
+        if (typeof mq.addEventListener === 'function') mq.addEventListener('change', syncThemeTone);
+      }
+      if (typeof MutationObserver === 'function') {
+        themeObserver = new MutationObserver(() => {
+          if (appearance.themeMode === 'auto') syncThemeTone();
+        });
+        themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style', 'data-theme'] });
+        themeObserver.observe(document.body, { attributes: true, attributeFilter: ['class', 'style', 'data-theme'] });
+        if (document.head) themeObserver.observe(document.head, { childList: true, subtree: true, attributes: true });
+      }
+
+      btnRefresh.addEventListener('click', handleManualRefresh);
+      load(true);
+      setInterval(() => {
+        if (!document.hidden) {
+          load(false);
+          updateIdleIndicator();
+        }
+      }, POLL_MS);
+    })();
+  </script>
+</body>
+</html>

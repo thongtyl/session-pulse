@@ -1,0 +1,11 @@
+{
+  "defaultLang": "en",
+  "perfWarn": 150000,
+  "perfCrit": 300000,
+  "contextWindows": {
+    "gemini": 1000000,
+    "claude": 200000,
+    "gpt": 200000,
+    "default": 1000000
+  }
+}

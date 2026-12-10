@@ -1,0 +1,2230 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import vm from 'node:vm';
+
+import {
+  analyzeTranscriptFile,
+  analyzeTranscriptText,
+  clampHistoryLimit,
+  fetchConversationTitle,
+  isValidConversationId,
+  loadConfig,
+  scanRecentSessions,
+  summarizeSessionHistory,
+} from '../sidecars/pulse/analyzer.mjs';
+
+const VALID_UUID = '11111111-2222-4333-8444-555555555555';
+
+const TEST_CONFIG = {
+  perfWarn: 150_000,
+  perfCrit: 300_000,
+  contextWindows: {
+    gemini: 1_000_000,
+    claude: 200_000,
+    gpt: 200_000,
+    default: 1_000_000,
+  },
+};
+
+function makeJsonl(rows) {
+  return rows.map((r) => JSON.stringify(r)).join('\n') + '\n';
+}
+
+function closeTo(actual, expected, eps = 1e-6) {
+  assert.ok(
+    Math.abs(actual - expected) <= eps,
+    `Expected ${actual} to be within ${eps} of ${expected}`,
+  );
+}
+
+test('GC-01: accumulates input_tokens + cache_read_tokens, step cache hit, and delta_context', () => {
+  const jsonl = makeJsonl([
+    {
+      step_index: 0,
+      type: 'USER_INPUT',
+      created_at: '2026-12-09T06:00:00Z',
+      content: '<USER_REQUEST>\nCheck token calculation\n</USER_REQUEST>',
+    },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-high',
+      created_at: '2026-12-09T06:00:02Z',
+      input_tokens: 20_000,
+      cache_read_tokens: 0,
+      output_tokens: 1_000,
+    },
+    {
+      step_index: 2,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-high',
+      created_at: '2026-12-09T06:00:05Z',
+      input_tokens: 10_000,
+      cache_read_tokens: 20_000,
+      output_tokens: 500,
+    },
+  ]);
+
+  const report = analyzeTranscriptText(jsonl, VALID_UUID, TEST_CONFIG);
+
+  assert.equal(report.session_id, VALID_UUID);
+  assert.equal(report.user_turn_count, 1);
+  assert.equal(report.steps.length, 2);
+
+  const step2 = report.steps[1];
+  assert.equal(step2.input_tokens, 30_000);
+  assert.equal(step2.uncached_input_tokens, 10_000);
+  assert.equal(step2.cached_tokens, 20_000);
+  closeTo(step2.cache_hit_rate, 66.7, 0.05);
+  assert.equal(step2.delta_context, 10_000);
+
+  assert.equal(report.totals.input_tokens, 50_000);
+  assert.equal(report.totals.uncached_input_tokens, 30_000);
+  assert.equal(report.totals.cached_tokens, 20_000);
+  assert.equal(report.totals.output_tokens, 1_500);
+  closeTo(report.totals.cache_hit_pct, 40.0, 0.05);
+});
+
+test('GC-02: separates base_context (Step 1), session_growth, and tokens_saved_by_cache in 100% Pure Token mode', () => {
+  const jsonl = makeJsonl([
+    {
+      step_index: 0,
+      type: 'USER_INPUT',
+      created_at: '2026-12-09T06:00:00Z',
+      content: 'Base context vs growth check',
+    },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-hydrogen-xhigh',
+      created_at: '2026-12-09T06:00:02Z',
+      input_tokens: 20_000,
+      cache_read_tokens: 0,
+      output_tokens: 1_000,
+    },
+    {
+      step_index: 2,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-hydrogen-xhigh',
+      created_at: '2026-12-09T06:00:04Z',
+      input_tokens: 10_000,
+      cache_read_tokens: 20_000,
+      output_tokens: 500,
+    },
+    {
+      step_index: 3,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-hydrogen-xhigh',
+      created_at: '2026-12-09T06:00:06Z',
+      input_tokens: 15_000,
+      cache_read_tokens: 30_000,
+      output_tokens: 500,
+    },
+  ]);
+
+  const report = analyzeTranscriptText(jsonl, VALID_UUID, TEST_CONFIG);
+
+  assert.equal(report.totals.base_context, 20_000);
+  assert.equal(report.totals.current_context, 45_000);
+  assert.equal(report.totals.session_growth, 25_000);
+  assert.equal(report.totals.tokens_saved_by_cache, 50_000);
+
+  // Pure Token enforcement: no USD/VND cost fields or currency symbols
+  assert.equal('total_cost' in report.totals, false);
+  assert.equal('usd_to_vnd' in report, false);
+  assert.equal('cost_trend' in report, false);
+  assert.equal('cost' in report.steps[0], false);
+  assert.doesNotMatch(report.optimum.reason, /\$/);
+  assert.doesNotMatch(report.token_trend.summary, /\$/);
+});
+
+test('GC-03: optimum score returns wait ("Mới bắt đầu", score 100) and green perf_zone for early session', () => {
+  const jsonl = makeJsonl([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-09T06:00:00Z', content: 'Hi' },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-high',
+      created_at: '2026-12-09T06:00:02Z',
+      input_tokens: 20_000,
+      cache_read_tokens: 0,
+      output_tokens: 500,
+    },
+    {
+      step_index: 2,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-high',
+      created_at: '2026-12-09T06:00:04Z',
+      input_tokens: 5_000,
+      cache_read_tokens: 20_000,
+      output_tokens: 500,
+    },
+  ]);
+
+  const report = analyzeTranscriptText(jsonl, VALID_UUID, TEST_CONFIG);
+  assert.equal(report.optimum.state, 'wait');
+  assert.equal(report.optimum.label, 'Mới bắt đầu');
+  assert.equal(report.optimum.score, 100);
+  assert.equal(report.optimum.current_context, 25_000);
+  assert.equal(report.perf_zone, 'green');
+  assert.equal(report.optimum.perf_zone, 'green');
+});
+
+test('GC-04: red perf_zone (>= 300K) on 1.00M Gemini window shows 31% and advises handoff + new chat', () => {
+  const rows = [
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-09T06:00:00Z', content: 'Heavy session' },
+  ];
+  for (let i = 1; i <= 10; i++) {
+    const total = 40_000 + i * 27_000; // reaches 310,000 at step 10
+    const cached = i === 1 ? 0 : Math.round(total * 0.8);
+    const uncached = total - cached;
+    rows.push({
+      step_index: i,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-high',
+      created_at: `2026-12-09T06:00:${String(i * 2).padStart(2, '0')}Z`,
+      input_tokens: uncached,
+      cache_read_tokens: cached,
+      output_tokens: 800,
+    });
+  }
+
+  const report = analyzeTranscriptText(makeJsonl(rows), VALID_UUID, TEST_CONFIG);
+  assert.equal(report.context_window, 1_000_000);
+  assert.equal(report.totals.current_context, 310_000);
+  closeTo(report.ctx_window_pct, 31.0, 0.05);
+  assert.equal(report.perf_zone, 'red');
+  assert.equal(report.optimum.perf_zone, 'red');
+  assert.equal(report.optimum.state, 'new');
+  assert.equal(report.optimum.label, 'Nên tạo mới');
+  assert.ok(report.optimum.score < 25, `Expected score < 25, got ${report.optimum.score}`);
+  assert.match(report.optimum.perf_advice, /Handoff/i);
+  assert.match(report.optimum.perf_advice, /mới/i);
+});
+
+test('GC-04b: yellow perf_zone (150K..299K) and early red session (n < 4, >= perfCrit) warn properly', () => {
+  const yellowJsonl = makeJsonl([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-09T06:00:00Z', content: 'Mid session' },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-hydrogen-xhigh',
+      created_at: '2026-12-09T06:00:02Z',
+      input_tokens: 160_000,
+      cache_read_tokens: 0,
+      output_tokens: 500,
+    },
+  ]);
+  const yellowReport = analyzeTranscriptText(yellowJsonl, VALID_UUID, TEST_CONFIG);
+  assert.equal(yellowReport.perf_zone, 'yellow');
+  closeTo(yellowReport.ctx_window_pct, 16.0, 0.05);
+  assert.equal(yellowReport.cache_miss_count, 0);
+  assert.doesNotMatch(yellowReport.optimum.reason, /vừa mất cache/, 'Initial cold-start Step 1 must not trigger cache-reset penalty');
+
+  const earlyCritJsonl = makeJsonl([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-09T06:00:00Z', content: 'Huge first prompt' },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-high',
+      created_at: '2026-12-09T06:00:02Z',
+      input_tokens: 310_000,
+      cache_read_tokens: 0,
+      output_tokens: 500,
+    },
+  ]);
+  const earlyCritReport = analyzeTranscriptText(earlyCritJsonl, VALID_UUID, TEST_CONFIG);
+  assert.equal(earlyCritReport.perf_zone, 'red');
+  assert.equal(earlyCritReport.optimum.state, 'new');
+  assert.ok(earlyCritReport.optimum.score < 25);
+});
+
+test('GC-05: optimum score penalizes sudden cache drop and explains reset step without USD text', () => {
+  const rows = [
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-09T06:00:00Z', content: 'Cache drop test' },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-high',
+      created_at: '2026-12-09T06:00:01Z',
+      input_tokens: 60_000,
+      cache_read_tokens: 0,
+      output_tokens: 500,
+    },
+    {
+      step_index: 2,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-high',
+      created_at: '2026-12-09T06:00:02Z',
+      input_tokens: 8_000,
+      cache_read_tokens: 72_000,
+      output_tokens: 500,
+    },
+    {
+      step_index: 3,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-high',
+      created_at: '2026-12-09T06:00:03Z',
+      input_tokens: 8_000,
+      cache_read_tokens: 72_000,
+      output_tokens: 500,
+    },
+    {
+      step_index: 4,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-high',
+      created_at: '2026-12-09T06:00:04Z',
+      input_tokens: 75_000,
+      cache_read_tokens: 5_000,
+      output_tokens: 500,
+    },
+  ];
+
+  const report = analyzeTranscriptText(makeJsonl(rows), VALID_UUID, TEST_CONFIG);
+  assert.match(report.optimum.reason, /vừa mất cache ở bước #4/);
+  assert.doesNotMatch(report.optimum.reason, /\$/);
+});
+
+test('GC-06: resolves model contextWindows (Gemini 1M, Claude 200K, unknown default 1M) and custom config thresholds', () => {
+  const makeSingleModelReport = (model, tokens, cfg = TEST_CONFIG) =>
+    analyzeTranscriptText(
+      makeJsonl([
+        { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-09T06:00:00Z', content: 'Model window test' },
+        {
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          model,
+          created_at: '2026-12-09T06:00:02Z',
+          input_tokens: tokens,
+          cache_read_tokens: 0,
+          output_tokens: 500,
+        },
+      ]),
+      VALID_UUID,
+      cfg,
+    );
+
+  const geminiReport = makeSingleModelReport('gemini-4-neon-high', 100_000);
+  assert.equal(geminiReport.context_window, 1_000_000);
+  closeTo(geminiReport.ctx_window_pct, 10.0, 0.05);
+  assert.equal(geminiReport.perf_zone, 'green');
+
+  const claudeReport = makeSingleModelReport('claude-sonnet-4', 100_000);
+  assert.equal(claudeReport.context_window, 200_000);
+  closeTo(claudeReport.ctx_window_pct, 50.0, 0.05);
+  assert.equal(claudeReport.perf_zone, 'green');
+
+  const unknownReport = makeSingleModelReport('experimental-model-x', 100_000);
+  assert.equal(unknownReport.context_window, 1_000_000);
+  closeTo(unknownReport.ctx_window_pct, 10.0, 0.05);
+
+  // Changing perfWarn / perfCrit in config shifts perf_zone without code changes
+  const tighterConfig = {
+    ...TEST_CONFIG,
+    perfWarn: 80_000,
+    perfCrit: 100_000,
+  };
+  const shifted = makeSingleModelReport('gemini-4-neon-high', 100_000, tighterConfig);
+  assert.equal(shifted.perf_zone, 'red');
+  assert.equal(shifted.optimum.state, 'new');
+});
+
+test('FM-01: returns error no-transcript cleanly for 0-byte or missing transcript file', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pulse-test-'));
+  try {
+    const emptyFile = join(dir, 'empty.jsonl');
+    writeFileSync(emptyFile, '', 'utf8');
+
+    const resEmpty = await analyzeTranscriptFile(emptyFile, VALID_UUID, TEST_CONFIG);
+    assert.equal(resEmpty.error, 'no-transcript');
+
+    const resMissing = await analyzeTranscriptFile(join(dir, 'missing.jsonl'), VALID_UUID, TEST_CONFIG);
+    assert.equal(resMissing.error, 'no-transcript');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('FM-02: ignores truncated/corrupted trailing JSONL line while keeping valid lines', () => {
+  const jsonl =
+    JSON.stringify({
+      step_index: 0,
+      type: 'USER_INPUT',
+      created_at: '2026-12-09T06:00:00Z',
+      content: 'Valid prompt',
+    }) +
+    '\n' +
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-high',
+      created_at: '2026-12-09T06:00:02Z',
+      input_tokens: 10_000,
+      cache_read_tokens: 0,
+      output_tokens: 500,
+    }) +
+    '\n{"step_index":2,"type":"PLANNER_RESPONSE","input_tok';
+
+  const report = analyzeTranscriptText(jsonl, VALID_UUID, TEST_CONFIG);
+  assert.equal(report.user_turn_count, 1);
+  assert.equal(report.steps.length, 1);
+  assert.equal(report.totals.input_tokens, 10_000);
+});
+
+test('FM-03: rejects empty or path-traversal conversationId without accessing disk', async () => {
+  assert.equal(isValidConversationId(''), false);
+  assert.equal(isValidConversationId('../../etc/passwd'), false);
+  assert.equal(isValidConversationId(VALID_UUID), true);
+
+  const badResult = await analyzeTranscriptFile('/nonexistent/should/never/read', '../../etc/passwd', TEST_CONFIG);
+  assert.equal(badResult.error, 'no-conversation');
+});
+
+test('FM-04: handles PLANNER_RESPONSE without token usage without NaN or division by zero', () => {
+  const jsonl = makeJsonl([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-09T06:00:00Z', content: 'Unmetered check' },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      model: 'custom-unmetered',
+      created_at: '2026-12-09T06:00:01Z',
+      input_tokens: null,
+      cache_read_tokens: null,
+      output_tokens: null,
+      tool_calls: [{ name: 'read_file', args: { Path: '"c:\\test\\file.md"' } }],
+    },
+  ]);
+
+  const report = analyzeTranscriptText(jsonl, VALID_UUID, TEST_CONFIG);
+  assert.equal(report.model_step_count, 1);
+  assert.equal(report.token_step_count, 0);
+  assert.equal(report.models[0].unmetered_steps, 1);
+  assert.equal(report.totals.base_context, 0);
+  assert.equal(report.totals.current_context, 0);
+  assert.equal(report.totals.session_growth, 0);
+  assert.equal(report.totals.tokens_saved_by_cache, 0);
+  assert.equal(report.totals.cache_hit_pct, 0);
+  assert.equal(Number.isNaN(report.optimum.score), false);
+  assert.equal(report.tools[0].name, 'read_file');
+  assert.equal(report.tools[0].count, 1);
+  assert.equal(report.steps[0].tool_details[0].summary, 'file.md');
+});
+
+test('FM-05 & loadConfig: config.json loads Pure Token schema and index.html esc() neutralizes XSS', async () => {
+  const jsonl = makeJsonl([
+    {
+      step_index: 0,
+      type: 'USER_INPUT',
+      created_at: '2026-12-09T06:00:00Z',
+      content: '<USER_REQUEST>\nTest <script>alert(1)</script> prompt\n</USER_REQUEST>',
+    },
+  ]);
+  const report = analyzeTranscriptText(jsonl, VALID_UUID, TEST_CONFIG);
+  assert.match(report.title, /<script>alert\(1\)<\/script>/);
+
+  const html = readFileSync(new URL('../sidecars/pulse/index.html', import.meta.url), 'utf8');
+  const escMatch = html.match(/const esc = \(s\) => ([\s\S]*?);\r?\n/);
+  assert.ok(escMatch, 'index.html must define const esc');
+  const escFn = new Function('s', `return (${escMatch[1]});`);
+  assert.equal(
+    escFn('<script>alert("xss\'&")</script>'),
+    '&lt;script&gt;alert(&quot;xss&#39;&amp;&quot;)&lt;/script&gt;',
+  );
+
+  const cfg = await loadConfig(new URL('../sidecars/pulse/config.json', import.meta.url));
+  assert.equal(cfg.perfWarn, 150_000);
+  assert.equal(cfg.perfCrit, 300_000);
+  assert.equal(cfg.contextWindows.default, 1_000_000);
+  assert.equal(cfg.contextWindows.claude, 200_000);
+  assert.equal('usdToVnd' in cfg, false);
+  assert.equal('modelPricing' in cfg, false);
+});
+
+test('Compaction resilience: handles context shrink after /compact immediately', () => {
+  const jsonl = makeJsonl([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-09T06:00:00Z', content: 'Long chat' },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-hydrogen-xhigh',
+      created_at: '2026-12-09T06:00:01Z',
+      input_tokens: 25_000,
+      cache_read_tokens: 0,
+      output_tokens: 400,
+    },
+    {
+      step_index: 2,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-hydrogen-xhigh',
+      created_at: '2026-12-09T06:00:02Z',
+      input_tokens: 50_000,
+      cache_read_tokens: 270_000,
+      output_tokens: 400,
+    },
+    {
+      step_index: 3,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-hydrogen-xhigh',
+      created_at: '2026-12-09T06:00:03Z',
+      input_tokens: 60_000,
+      cache_read_tokens: 0,
+      output_tokens: 300,
+    },
+  ]);
+
+  const report = analyzeTranscriptText(jsonl, VALID_UUID, TEST_CONFIG);
+  assert.equal(report.totals.base_context, 25_000);
+  assert.equal(report.totals.current_context, 60_000);
+  assert.equal(report.totals.session_growth, 35_000);
+  assert.equal(report.perf_zone, 'green');
+});
+
+test('analyzeTranscriptFile: parses a real multi-step JSONL file on disk end-to-end', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pulse-e2e-'));
+  try {
+    const file = join(dir, 'transcript.jsonl');
+    writeFileSync(
+      file,
+      makeJsonl([
+        { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-09T06:00:00Z', content: 'Run E2E check' },
+        {
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-hydrogen-high',
+          created_at: '2026-12-09T06:00:03Z',
+          input_tokens: 15_000,
+          cache_read_tokens: 0,
+          output_tokens: 400,
+        },
+      ]),
+      'utf8',
+    );
+    const res = await analyzeTranscriptFile(file, VALID_UUID, TEST_CONFIG);
+    assert.equal(res.ok, true);
+    assert.equal(res.primary_model, 'gemini-4-hydrogen-high');
+    assert.equal(res.context_window, 1_000_000);
+    assert.equal(res.user_turn_count, 1);
+    assert.equal(res.totals.total_tokens, 15_400);
+    assert.equal(res.totals.base_context, 15_000);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Phase 3 UI Contract: Pure Token, Progressive Disclosure, 0 external URLs, consolidated model pill, and SVG chart', () => {
+  const html = readFileSync(new URL('../sidecars/pulse/index.html', import.meta.url), 'utf8');
+
+  // 1. Offline & Zero External URLs
+  assert.doesNotMatch(html, /https?:\/\//i, 'index.html must not contain external http(s) URLs');
+  assert.doesNotMatch(html, /src=["']\/\//i, 'index.html must not contain protocol-relative CDN URLs');
+
+  // 2. Pure Token (no USD pricing remnants, no unused CSV export)
+  assert.doesNotMatch(html, /fmtUsd|total_cost|cache_saved.*\$|usdToVnd/i);
+  assert.doesNotMatch(html, /btnExportCsv|Xuất CSV|exportCsv/i, 'CSV export should be removed in Pure Token v1.0');
+
+  // 3. Progressive Disclosure & key Nhịp 3A/3B UI elements
+  assert.match(html, /Nền mặc định \(Step 1\)/);
+  assert.match(html, /Phát sinh/);
+  assert.match(html, /Copy Handoff/);
+  assert.doesNotMatch(html, /1-Click Copy Prompt Handoff/i, 'Button label should be concise (Copy Handoff)');
+  assert.match(html, /class="hero-action"/, 'Copy Handoff button should live in Hero right action slot');
+  assert.match(html, /class="diag-chip/, 'Threshold and optimum diagnostics should render as colored chips');
+  assert.match(html, /Chi tiết kỹ thuật &amp; Biểu đồ|Chi tiết kỹ thuật & Biểu đồ/);
+  assert.match(html, /Cài đặt hiển thị &amp; Giao diện|Cài đặt hiển thị & Giao diện/);
+  assert.match(html, /type="color"/, 'UI should provide color customization pickers');
+  assert.match(html, /\^#\[0-9a-f\]\{6\}\$/i, 'Custom hex colors from localStorage must be strictly validated');
+  assert.match(html, /<svg\b/i);
+  assert.match(html, /Steps/i);
+  assert.match(html, /Turns/i);
+  assert.match(html, /Tools/i);
+
+  // 3a. Model pill consolidated on topbar (+N tooltip) and not duplicated in statusHeader
+  assert.match(html, /modelBadge\.title\s*=/, 'Topbar modelBadge must set tooltip for switched models');
+  assert.match(html, /\(\+\$\{extraCount\}\)/, 'Topbar modelBadge must show compact (+N) when models switched');
+  assert.doesNotMatch(html, /switchedModel/, 'Status card header must not render duplicate model text');
+
+  // 3b. fmtTok handles negative deltas cleanly (e.g. -260000 -> -260.0K)
+  const fmtTokMatch = html.match(/function fmtTok\(n\) \{([\s\S]*?)\r?\n\s*\}/);
+  assert.ok(fmtTokMatch, 'index.html must define fmtTok()');
+  const fmtTokFn = new Function('n', fmtTokMatch[1]);
+  assert.equal(fmtTokFn(-260_000), '-260.0K');
+  assert.equal(fmtTokFn(1_000_000), '1.00M');
+
+  // 4. Light / Dark theme sync
+  assert.match(html, /prefers-color-scheme:\s*dark/);
+  assert.match(html, /vscode-dark|vscode-light|vscode-editor-background/);
+
+  // 5. Valid JS syntax in inline <script> and no inline event handlers
+  assert.doesNotMatch(html, /\son(click|load|error|mouseover|change)\s*=/i);
+  const scriptMatches = [...html.matchAll(/<script>([\s\S]*?)<\/script>/gi)];
+  assert.equal(scriptMatches.length, 1, 'index.html should contain exactly one inline <script> block');
+  assert.doesNotThrow(() => new Function(scriptMatches[0][1]), 'index.html inline script must parse cleanly');
+
+  // 7. Polling recovery & Theme non-locking regressions (from Audit)
+  const showBannerFnMatch = html.match(/function showBanner\([\s\S]*?\r?\n\s*\}/);
+  assert.ok(showBannerFnMatch, 'index.html must define showBanner()');
+  assert.match(showBannerFnMatch[0], /lastSig\s*=\s*''/, 'showBanner() must reset lastSig to prevent polling error deadlock');
+
+  const syncThemeFnMatch = html.match(/function syncThemeTone\([\s\S]*?\r?\n\s*\}/);
+  assert.ok(syncThemeFnMatch, 'index.html must define syncThemeTone()');
+  assert.match(syncThemeFnMatch[0], /delete\s+document\.documentElement\.dataset\.pulseTone/, 'syncThemeTone() must clear stale data-pulse-tone before resolving theme');
+
+  const renderSettingsMatch = html.match(/function renderSettings\([\s\S]*?\r?\n\s*\}/);
+  assert.ok(renderSettingsMatch, 'index.html must define renderSettings()');
+  assert.doesNotMatch(renderSettingsMatch[0], /accSettings\.contains\(document\.activeElement\)/, 'renderSettings() must only skip input sync when threshold inputs themselves are focused');
+  assert.match(renderSettingsMatch[0], /document\.activeElement\s*===\s*inpPerfWarn/);
+
+  // 8. CSS theme/color shadowing guard & color helper runtime checks (Phase 3B Audit)
+  assert.doesNotMatch(
+    html,
+    /(?:^|,\s*)body\.vscode-(?:light|dark|high-contrast)\s*[,{]/m,
+    'Theme tokens must live on <html>, never directly on body.vscode-*, so inline custom colors on <html> are never shadowed',
+  );
+  const validHexMatch = html.match(/function validHex\(v\) \{([\s\S]*?)\r?\n\s*\}/);
+  assert.ok(validHexMatch, 'index.html must define validHex()');
+  const validHexFn = new Function('v', `const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;\n${validHexMatch[1]}`);
+  assert.equal(validHexFn('#2563EB'), '#2563eb');
+  assert.equal(validHexFn('red; background:url(evil)'), '');
+  assert.equal(validHexFn('#fff'), '');
+
+  const hexToRgbMatch = html.match(/function hexToRgb\(hex\) \{([\s\S]*?)\r?\n      \}/);
+  const pickContrastMatch = html.match(/function pickContrastFg\(hex\) \{([\s\S]*?)\r?\n      \}/);
+  assert.ok(hexToRgbMatch && pickContrastMatch, 'index.html must define hexToRgb() and pickContrastFg()');
+  const pickContrastFn = new Function(
+    'hex',
+    `const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;\nfunction validHex(v){${validHexMatch[1]}}\nfunction hexToRgb(hex){${hexToRgbMatch[1]}}\n${pickContrastMatch[1]}`,
+  );
+  assert.equal(pickContrastFn('#facc15'), '#0f172a');
+  assert.equal(pickContrastFn('#1d4ed8'), '#ffffff');
+});
+
+test('Edge cases: fractional config < 1 falls back cleanly and zero-input output step does not zero current_context', () => {
+  const report = analyzeTranscriptText(
+    makeJsonl([
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-09T06:00:00Z', content: 'Check edge cases' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        created_at: '2026-12-09T06:00:01Z',
+        input_tokens: 40_000,
+        cache_read_tokens: 0,
+        output_tokens: 500,
+      },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        created_at: '2026-12-09T06:00:02Z',
+        input_tokens: 0,
+        cache_read_tokens: 0,
+        output_tokens: 200,
+      },
+    ]),
+    VALID_UUID,
+    { perfWarn: 0.5, perfCrit: 0.9, contextWindows: { '': 999, default: 0.4 } },
+  );
+
+  assert.equal(report.perf_warn, 150_000);
+  assert.equal(report.perf_crit, 300_000);
+  assert.equal(report.context_window, 1_000_000);
+  assert.equal(report.totals.base_context, 40_000);
+  assert.equal(report.totals.current_context, 40_000);
+});
+
+test('Phase 3B polish: Yellow zone (268.9K, high cache 96%) stays "Sắp tới hạn" instead of prematurely "Nên tạo mới"', () => {
+  const rows = [
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-09T06:00:00Z', content: 'Long tool run' },
+  ];
+  for (let i = 1; i <= 41; i++) {
+    const total = Math.round(21_700 + ((268_900 - 21_700) * (i - 1)) / 40);
+    const cached = i === 1 ? 0 : Math.round(total * 0.96);
+    const uncached = total - cached;
+    rows.push({
+      step_index: i,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-hydrogen-xhigh',
+      created_at: `2026-12-09T06:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}Z`,
+      input_tokens: uncached,
+      cache_read_tokens: cached,
+      output_tokens: 600,
+    });
+  }
+
+  const report = analyzeTranscriptText(makeJsonl(rows), VALID_UUID, TEST_CONFIG);
+  assert.equal(report.perf_zone, 'yellow');
+  assert.equal(report.optimum.state, 'near');
+  assert.equal(report.optimum.label, 'Sắp tới hạn');
+  assert.ok(report.optimum.score >= 25 && report.optimum.score < 55, `Expected yellow-zone score in [25, 55), got ${report.optimum.score}`);
+});
+
+test('Phase 3B polish: extracts readable title when first USER_INPUT uses @[Quote] block', () => {
+  const quoteOnly = makeJsonl([
+    {
+      step_index: 0,
+      type: 'USER_INPUT',
+      created_at: '2026-12-09T07:15:40Z',
+      content:
+        '<USER_REQUEST>\n@[Quote] \n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n@[Quote] is a [Text Block]:\nNạp handoff và tiếp tục Phase 3 cho Session Pulse\n</ADDITIONAL_METADATA>',
+    },
+  ]);
+  const r1 = analyzeTranscriptText(quoteOnly, VALID_UUID, TEST_CONFIG);
+  assert.equal(r1.title, 'Nạp handoff và tiếp tục Phase 3 cho Session Pulse');
+
+  const quotePrefix = makeJsonl([
+    {
+      step_index: 0,
+      type: 'USER_INPUT',
+      created_at: '2026-12-09T07:20:00Z',
+      content: '<USER_REQUEST>\n@[Quote] ok, sửa nút Copy Handoff nhé\n</USER_REQUEST>',
+    },
+  ]);
+  const r2 = analyzeTranscriptText(quotePrefix, VALID_UUID, TEST_CONFIG);
+  assert.equal(r2.title, 'ok, sửa nút Copy Handoff nhé');
+});
+
+test('Phase 3C UX Polish: fetchConversationTitle enforces loopback-only LS address and extracts title/summary safely', async () => {
+  const calls = [];
+  const mockFetch = async (url, init) => {
+    calls.push({ url, init });
+    return {
+      ok: true,
+      async json() {
+        return {
+          id: VALID_UUID,
+          annotations: { title: '  UX Polish Phase 3 Session Pulse  ' },
+          state: { summary: 'Fallback summary text' },
+        };
+      },
+    };
+  };
+
+  // 1. Valid localhost returns annotations.title with required Connect headers
+  const title1 = await fetchConversationTitle(VALID_UUID, {
+    env: { ANTIGRAVITY_LS_ADDRESS: 'localhost:5387', ANTIGRAVITY_CSRF_TOKEN: 'tok-123' },
+    fetchImpl: mockFetch,
+  });
+  assert.equal(title1, 'UX Polish Phase 3 Session Pulse');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'http://localhost:5387/product.v1.ConversationService/GetConversation');
+  assert.equal(calls[0].init.redirect, 'error');
+  assert.equal(calls[0].init.headers['Connect-Protocol-Version'], '1');
+  assert.equal(calls[0].init.headers['x-antigravity-csrf-token'], 'tok-123');
+
+  // 2. Falls back to state.summary when annotations.title is empty or non-string
+  const summaryFetch = async () => ({
+    ok: true,
+    async json() {
+      return { annotations: { title: { unexpected: true } }, state: { summary: 'Summary fallback title' } };
+    },
+  });
+  const title2 = await fetchConversationTitle(VALID_UUID, {
+    env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:6123', ANTIGRAVITY_CSRF_TOKEN: 'tok-123' },
+    fetchImpl: summaryFetch,
+  });
+  assert.equal(title2, 'Summary fallback title');
+
+  // 3. Rejects non-loopback addresses without firing network calls (Security Guardrail)
+  let externalCalled = false;
+  const guardFetch = async () => {
+    externalCalled = true;
+    return { ok: true, async json() { return { annotations: { title: 'Should not happen' } }; } };
+  };
+  for (const badAddr of ['evil.example.com:443', '10.0.0.5:5387', '0.0.0.0:5387', 'localhost:99999', 'http://localhost:5387']) {
+    const blocked = await fetchConversationTitle(VALID_UUID, {
+      env: { ANTIGRAVITY_LS_ADDRESS: badAddr, ANTIGRAVITY_CSRF_TOKEN: 'tok-123' },
+      fetchImpl: guardFetch,
+    });
+    assert.equal(blocked, null, `Expected non-loopback/malformed address "${badAddr}" to be blocked`);
+  }
+  assert.equal(externalCalled, false, 'fetchImpl must never be called for non-loopback addresses');
+
+  // 4. Missing env vars, bad UUID, or network failure return null gracefully
+  assert.equal(await fetchConversationTitle(VALID_UUID, { env: {}, fetchImpl: guardFetch }), null);
+  assert.equal(
+    await fetchConversationTitle('../../etc/passwd', {
+      env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387', ANTIGRAVITY_CSRF_TOKEN: 'tok-123' },
+      fetchImpl: guardFetch,
+    }),
+    null,
+  );
+  const failFetch = async () => { throw new Error('ECONNREFUSED'); };
+  assert.equal(
+    await fetchConversationTitle(VALID_UUID, {
+      env: { ANTIGRAVITY_LS_ADDRESS: '[::1]:5387', ANTIGRAVITY_CSRF_TOKEN: 'tok-123' },
+      fetchImpl: failFetch,
+    }),
+    null,
+  );
+
+  // 5. Aborts cleanly via AbortController when LS stalls past timeoutMs
+  let sawAbort = false;
+  const hangingFetch = (_url, init) => new Promise((_resolve, reject) => {
+    init.signal.addEventListener('abort', () => {
+      sawAbort = true;
+      reject(new Error('Aborted'));
+    });
+  });
+  const timedOut = await fetchConversationTitle(VALID_UUID, {
+    env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387', ANTIGRAVITY_CSRF_TOKEN: 'tok-123' },
+    fetchImpl: hangingFetch,
+    timeoutMs: 200,
+  });
+  assert.equal(timedOut, null);
+  assert.equal(sawAbort, true);
+});
+
+test('Phase 3C UX Polish: neutral copywriting, WCAG AA contrast/typography, in-button Copy Handoff, and Ultra-Lean prompt', () => {
+  // 1. Analyzer neutral copywriting (no "vùng Đỏ/Vàng/Xanh")
+  const heavyRows = [
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-09T06:00:00Z', content: 'Neutral copy check' },
+  ];
+  for (let i = 1; i <= 5; i++) {
+    heavyRows.push({
+      step_index: i,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-high',
+      created_at: `2026-12-09T06:00:0${i}Z`,
+      input_tokens: 320_000,
+      cache_read_tokens: 0,
+      output_tokens: 500,
+    });
+  }
+  const redReport = analyzeTranscriptText(makeJsonl(heavyRows), VALID_UUID, TEST_CONFIG);
+  assert.doesNotMatch(redReport.optimum.perf_advice, /vùng\s+(đỏ|vàng|xanh)|hiệu suất đỏ/i);
+  assert.doesNotMatch(redReport.optimum.reason, /vùng\s+(đỏ|vàng|xanh)/i);
+  assert.match(redReport.optimum.reason, /Ngữ cảnh quá tải/);
+
+  // 2. index.html typography, WCAG AA contrast, copywriting, in-button feedback, Ultra-Lean prompt, fallback #shortId
+  const html = readFileSync(new URL('../sidecars/pulse/index.html', import.meta.url), 'utf8');
+  assert.match(html, /font-size:\s*14px;/, 'Body font-size must be bumped to 14px');
+  assert.match(html, /--fallback-dim:\s*#475569;/, 'Light mode secondary text must use WCAG AA #475569');
+  assert.match(html, /--fallback-dim:\s*#cbd5e1;/, 'Dark mode secondary text must use WCAG AA #cbd5e1');
+  assert.match(html, /--dim:\s*var\(--fallback-dim\);/, 'Body --dim must use WCAG AA fallback-dim directly');
+
+  assert.doesNotMatch(html, /vùng\s+(?:đỏ|vàng|xanh)|Vàng ≥|Đỏ ≥/i, 'Old zone wording must be replaced');
+  assert.doesNotMatch(html, /\bOptimum\s/, 'Old Optimum UI label must be replaced with Sức khỏe:');
+  assert.match(html, /Ngữ cảnh nhẹ/);
+  assert.match(html, /Ngữ cảnh cao/);
+  assert.match(html, /Ngữ cảnh quá tải/);
+  assert.match(html, /Sức khỏe:/);
+  assert.match(html, /Cảnh báo ≥/);
+  assert.match(html, /Quá tải ≥/);
+
+  // In-button green copied state (2500ms, no layout push)
+  assert.match(html, /✓ Đã copy!/);
+  assert.match(html, /classList\.add\(['"]copied['"]\)/);
+  assert.match(html, /2500/);
+
+  // Ultra-Lean handoff prompt (v3.0 generalized presets: universal default + file + custom)
+  assert.match(html, /function buildHandoffPrompt\(/);
+  assert.match(html, /STORAGE_HANDOFF_KEY\s*=\s*['"]sessionPulse\.handoffConfig\.v1['"]/);
+
+  // Fallback short ID display + main.mjs GetConversation wiring
+  assert.match(html, /title_source\s*!==\s*['"]api['"]/);
+  const mainJs = readFileSync(new URL('../sidecars/pulse/main.mjs', import.meta.url), 'utf8');
+  assert.match(mainJs, /fetchConversationTitle/);
+  assert.match(mainJs, /title_source/);
+});
+
+test('Phase 4 Bundle Contract: plugin.json v1.0.2 schema, square SVG logo, and session-health SKILL.md', () => {
+  // 1. plugin.json strict manifest schema
+  const manifest = JSON.parse(readFileSync(new URL('../plugin.json', import.meta.url), 'utf8'));
+  const allowedTopLevelKeys = new Set([
+    'name',
+    'displayName',
+    'version',
+    'description',
+    'logo',
+    'suggestedPrompts',
+    'author',
+    'homepage',
+    'repository',
+    'disabled',
+  ]);
+  for (const key of Object.keys(manifest)) {
+    assert.ok(allowedTopLevelKeys.has(key), `Unexpected top-level key in plugin.json: ${key}`);
+  }
+  assert.equal(manifest.name, 'session-pulse');
+  assert.equal(manifest.version, '3.0.0');
+  assert.equal(manifest.logo, 'assets/logo.svg');
+  assert.ok(Array.isArray(manifest.suggestedPrompts) && manifest.suggestedPrompts.length === 3);
+
+  // 2. Square vector logo.svg with standard SVG xmlns and zero external links/scripts
+  const logoSvg = readFileSync(new URL('../assets/logo.svg', import.meta.url), 'utf8');
+  assert.match(logoSvg, /<svg\b[^>]*xmlns="http:\/\/www\.w3\.org\/2000\/svg"[^>]*viewBox="0 0 128 128"/);
+  const logoWithoutXmlns = logoSvg.replace(/xmlns="http:\/\/www\.w3\.org\/2000\/svg"/g, '');
+  assert.doesNotMatch(logoWithoutXmlns, /https?:\/\/|<script\b|\bon[a-z]+\s*=/i, 'logo.svg must be static and offline');
+
+  // 3. skills/session-health/SKILL.md valid frontmatter & clean portable instructions
+  const skillMd = readFileSync(new URL('../skills/session-health/SKILL.md', import.meta.url), 'utf8');
+  assert.match(skillMd, /^---\r?\n[\s\S]*?\bname:\s*session-health\b[\s\S]*?\bdescription:\s*.+[\s\S]*?\r?\n---/);
+  assert.match(skillMd, /check_health\.mjs/);
+  assert.doesNotMatch(skillMd, /https?:\/\//i, 'Skill must stay offline');
+});
+
+test('Phase 4 Skill Helper: buildHealthSummary & check_health.mjs compute top heavy steps, tools, and guard invalid IDs', async () => {
+  const { buildHealthSummary, runHealthCheck } = await import('../skills/session-health/scripts/check_health.mjs');
+
+  const dir = mkdtempSync(join(tmpdir(), 'pulse-skill-'));
+  try {
+    const brainRoot = join(dir, 'antigravity', 'brain', VALID_UUID, '.system_generated', 'logs');
+    const { mkdirSync } = await import('node:fs');
+    mkdirSync(brainRoot, { recursive: true });
+    const transcriptFile = join(brainRoot, 'transcript.jsonl');
+    writeFileSync(
+      transcriptFile,
+      makeJsonl([
+        { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-09T06:00:00Z', content: 'Audit heavy steps' },
+        {
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          created_at: '2026-12-09T06:00:02Z',
+          input_tokens: 20_000,
+          cache_read_tokens: 0,
+          output_tokens: 500,
+          tool_calls: [{ name: 'read_file', args: { Path: '"a.md"' } }],
+        },
+        {
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          created_at: '2026-12-09T06:00:04Z',
+          input_tokens: 90_000,
+          cache_read_tokens: 20_000,
+          output_tokens: 1_200,
+          tool_calls: [{ name: 'run_command', args: { toolSummary: 'Heavy build log' } }],
+        },
+        {
+          step_index: 3,
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          created_at: '2026-12-09T06:00:06Z',
+          input_tokens: 50_000,
+          cache_read_tokens: 110_000,
+          output_tokens: 800,
+          tool_calls: [{ name: 'read_file', args: { Path: '"b.md"' } }],
+        },
+        {
+          step_index: 4,
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          created_at: '2026-12-09T06:00:08Z',
+          input_tokens: 10_000,
+          cache_read_tokens: 160_000,
+          output_tokens: 400,
+        },
+      ]),
+      'utf8',
+    );
+
+    const res = await runHealthCheck(VALID_UUID, {
+      geminiDir: dir,
+      env: {},
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.active_model, 'gemini-4-neon-high');
+    assert.equal(res.current_context, 170_000);
+    assert.equal(res.base_context, 20_000);
+    assert.equal(res.session_growth, 150_000);
+    assert.equal(res.perf_zone, 'yellow');
+    assert.equal(res.top_heavy_steps.length, 3);
+    // Step 2 had largest positive growth (+90,000), Step 3 second (+50,000), Step 1 third (+20,000)
+    assert.equal(res.top_heavy_steps[0].step_index, 2);
+    assert.equal(res.top_heavy_steps[0].delta_context, 90_000);
+    assert.equal(res.top_heavy_steps[1].step_index, 3);
+    assert.equal(res.top_tools[0].name, 'read_file');
+    assert.equal(res.top_tools[0].count, 2);
+    assert.equal(typeof res.recommendation, 'string');
+    assert.equal('total_cost' in res, false);
+
+    // Invalid / traversal conversationId blocked safely
+    const bad = await runHealthCheck('../../etc/passwd', { geminiDir: dir, env: {} });
+    assert.equal(bad.ok, false);
+    assert.equal(bad.error, 'no-conversation');
+
+    // Missing transcript handled cleanly
+    const missing = await runHealthCheck('22222222-3333-4444-8555-666666666666', { geminiDir: dir, env: {} });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.error, 'no-transcript');
+
+    // Pure summary helper smoke check & compaction negative-delta exclusion
+    const rawReport = analyzeTranscriptText(readFileSync(transcriptFile, 'utf8'), VALID_UUID, TEST_CONFIG);
+    const summary = buildHealthSummary(rawReport);
+    assert.equal(summary.health_score, rawReport.optimum.score);
+
+    const compactedReport = analyzeTranscriptText(
+      makeJsonl([
+        { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-09T06:00:00Z', content: 'Compacted chat' },
+        { step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', created_at: '2026-12-09T06:00:01Z', input_tokens: 100_000, cache_read_tokens: 0, output_tokens: 400 },
+        { step_index: 2, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', created_at: '2026-12-09T06:00:02Z', input_tokens: 30_000, cache_read_tokens: 0, output_tokens: 300 },
+      ]),
+      VALID_UUID,
+      TEST_CONFIG,
+    );
+    const compactedSummary = buildHealthSummary(compactedReport);
+    assert.equal(compactedSummary.top_heavy_steps.length, 1);
+    assert.equal(compactedSummary.top_heavy_steps[0].step_index, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Phase 4.1 UX Polish: Refresh button gives visible spin, ✓ Đã mới / ! Lỗi feedback, and updated tooltip without layout shift', () => {
+  const html = readFileSync(new URL('../sidecars/pulse/index.html', import.meta.url), 'utf8');
+
+  // 1. Refresh button markup with fixed min-width & SVG icon
+  assert.match(html, /id="btnRefresh"[^>]*class="[^"]*refresh-btn[^"]*"/);
+  assert.match(html, /\.refresh-btn\s*\{[\s\S]*?min-width:\s*\d+px;/);
+  assert.match(html, /@keyframes\s+pulseSpin/);
+  assert.match(html, /\.refresh-btn\.is-loading\s+\.refresh-icon/);
+
+  // 2. Visible states: loading spin (>= 250ms), ✓ Đã mới (1500ms), ! Lỗi (2000ms) using .refresh-label to prevent narrow-width topbar wrap
+  assert.match(html, /✓<\/span><span class="refresh-label">Đã mới<\/span>/);
+  assert.match(html, /!<\/span><span class="refresh-label">Lỗi<\/span>/);
+  assert.doesNotMatch(html, /\.refresh-btn\.refreshed[^{]*\{[^}]*min-width:\s*auto/);
+  assert.match(html, /Cập nhật lúc/);
+  assert.match(html, /Lỗi làm mới lúc/);
+  assert.match(html, /button:not\(:disabled\):hover/);
+  assert.match(html, /minSpinMs|250/);
+  assert.match(html, /1500/);
+  assert.match(html, /2000/);
+
+  // 3. Manual refresh triggers handleManualRefresh while background polling remains silent
+  assert.match(html, /function handleManualRefresh\(/);
+  assert.match(html, /btnRefresh\.addEventListener\(['"]click['"],\s*handleManualRefresh\)/);
+  assert.match(html, /setInterval\([\s\S]*?load\(false\)/);
+});
+
+test('GC-07 (v1.0.2): Cache Miss Forensics tracks all 4 causes across entire session and exposes metrics in check_health', async () => {
+  const { buildHealthSummary } = await import('../skills/session-health/scripts/check_health.mjs');
+
+  const jsonl = makeJsonl([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-10T06:00:00Z', content: 'Cache forensics test' },
+    // Step 1: initial cold start — must NOT be flagged as cache_miss
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-high',
+      created_at: '2026-12-10T06:00:02Z',
+      input_tokens: 35_000,
+      cache_read_tokens: 0,
+      output_tokens: 400,
+    },
+    // Step 2: warm hit
+    {
+      step_index: 2,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-high',
+      created_at: '2026-12-10T06:00:05Z',
+      input_tokens: 5_000,
+      cache_read_tokens: 45_000,
+      output_tokens: 400,
+    },
+    // Step 3: 1h55m idle gap -> idle_timeout cache miss (64.8K reloaded)
+    {
+      step_index: 3,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-high',
+      created_at: '2026-12-10T07:55:05Z',
+      input_tokens: 64_800,
+      cache_read_tokens: 0,
+      output_tokens: 500,
+    },
+    // Steps 4..7: 4 warm tool steps afterwards — Step 3 miss must still persist in session forensics
+    {
+      step_index: 4,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-high',
+      created_at: '2026-12-10T07:55:10Z',
+      input_tokens: 4_000,
+      cache_read_tokens: 64_800,
+      output_tokens: 300,
+    },
+    {
+      step_index: 5,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-high',
+      created_at: '2026-12-10T07:55:15Z',
+      input_tokens: 3_000,
+      cache_read_tokens: 68_800,
+      output_tokens: 300,
+    },
+    {
+      step_index: 6,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-high',
+      created_at: '2026-12-10T07:55:20Z',
+      input_tokens: 3_000,
+      cache_read_tokens: 71_800,
+      output_tokens: 300,
+    },
+    {
+      step_index: 7,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-high',
+      created_at: '2026-12-10T07:55:25Z',
+      input_tokens: 3_000,
+      cache_read_tokens: 74_800,
+      output_tokens: 300,
+    },
+    // Step 8: model switch -> model_switch cache miss (80K reloaded)
+    {
+      step_index: 8,
+      type: 'PLANNER_RESPONSE',
+      model: 'claude-opus-5-5-high',
+      created_at: '2026-12-10T07:55:35Z',
+      input_tokens: 80_000,
+      cache_read_tokens: 0,
+      output_tokens: 500,
+    },
+    // Step 9: compaction -> context_reset cache miss (40K < 80K * 0.65)
+    {
+      step_index: 9,
+      type: 'PLANNER_RESPONSE',
+      model: 'claude-opus-5-5-high',
+      created_at: '2026-12-10T07:55:40Z',
+      input_tokens: 40_000,
+      cache_read_tokens: 0,
+      output_tokens: 300,
+    },
+    // Step 10: warm hit
+    {
+      step_index: 10,
+      type: 'PLANNER_RESPONSE',
+      model: 'claude-opus-5-5-high',
+      created_at: '2026-12-10T07:55:45Z',
+      input_tokens: 5_000,
+      cache_read_tokens: 45_000,
+      output_tokens: 300,
+    },
+    // Step 11: prefix/tool change (same model, 5s gap, context not shrunk) -> prefix_changed
+    {
+      step_index: 11,
+      type: 'PLANNER_RESPONSE',
+      model: 'claude-opus-5-5-high',
+      created_at: '2026-12-10T07:55:50Z',
+      input_tokens: 52_000,
+      cache_read_tokens: 2_000,
+      output_tokens: 300,
+    },
+  ]);
+
+  const report = analyzeTranscriptText(jsonl, VALID_UUID, TEST_CONFIG);
+
+  assert.equal(report.steps[0].cache_miss, false);
+  assert.equal(report.steps[2].cache_miss, true);
+  assert.equal(report.steps[2].cache_miss_cause, 'idle_timeout');
+  assert.equal(report.steps[2].idle_gap_seconds, 6900);
+  assert.match(report.steps[2].cache_miss_label, /1h55p/);
+
+  assert.equal(report.steps[7].model_switched, true);
+  assert.equal(report.steps[7].cache_miss, true);
+  assert.equal(report.steps[7].cache_miss_cause, 'model_switch');
+  assert.match(report.steps[7].cache_miss_label, /gemini-4-neon-high.*claude-opus-5-5-high/);
+
+  assert.equal(report.steps[8].cache_miss, true);
+  assert.equal(report.steps[8].cache_miss_cause, 'context_reset');
+
+  assert.equal(report.steps[10].cache_miss, true);
+  assert.equal(report.steps[10].cache_miss_cause, 'prefix_changed');
+
+  assert.equal(report.cache_miss_count, 4);
+  assert.equal(report.model_switch_count, 1);
+  assert.equal(report.tokens_reloaded_by_miss, 64_800 + 80_000 + 40_000 + 52_000);
+  assert.equal(report.totals.cache_miss_count, 4);
+  assert.equal(report.totals.tokens_reloaded_by_miss, 236_800);
+  assert.equal(report.totals.model_switch_count, 1);
+  assert.deepEqual(
+    report.cache_miss_events.map((e) => e.cause),
+    ['idle_timeout', 'model_switch', 'context_reset', 'prefix_changed'],
+  );
+
+  // check_health summary exposes the same Cache Hygiene metrics
+  const summary = buildHealthSummary(report);
+  assert.equal(summary.cache_miss_count, 4);
+  assert.equal(summary.tokens_reloaded_by_miss, 236_800);
+  assert.equal(summary.model_switch_count, 1);
+  assert.equal(summary.cache_miss_events.length, 4);
+  assert.deepEqual(summary.models, ['gemini-4-neon-high', 'claude-opus-5-5-high']);
+
+  // Edge case: missing or reversed timestamps must never produce negative/NaN idle_gap_seconds
+  const badTsReport = analyzeTranscriptText(
+    makeJsonl([
+      { step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', created_at: '2026-12-10T08:00:00Z', input_tokens: 40_000, cache_read_tokens: 0, output_tokens: 200 },
+      { step_index: 2, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', created_at: '2026-12-10T07:00:00Z', input_tokens: 45_000, cache_read_tokens: 0, output_tokens: 200 },
+      { step_index: 3, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', created_at: null, input_tokens: 50_000, cache_read_tokens: 0, output_tokens: 200 },
+    ]),
+    VALID_UUID,
+    TEST_CONFIG,
+  );
+  assert.equal(badTsReport.steps[1].idle_gap_seconds, 0);
+  assert.equal(badTsReport.steps[2].idle_gap_seconds, 0);
+  assert.equal(badTsReport.steps[1].cache_miss_cause, 'prefix_changed');
+
+  // Precedence ties: model_switch > context_reset > idle_timeout > prefix_changed
+  const tieReport = analyzeTranscriptText(
+    makeJsonl([
+      { step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', created_at: '2026-12-10T06:00:00Z', input_tokens: 120_000, cache_read_tokens: 0, output_tokens: 200 },
+      // Simultaneous model_switch + context_reset (< 65%) + idle_timeout (>= 300s) -> model_switch wins
+      { step_index: 2, type: 'PLANNER_RESPONSE', model: 'claude-opus-5-5-high', created_at: '2026-12-10T06:30:00Z', input_tokens: 50_000, cache_read_tokens: 0, output_tokens: 200 },
+      // Warm growth back to 120K
+      { step_index: 3, type: 'PLANNER_RESPONSE', model: 'claude-opus-5-5-high', created_at: '2026-12-10T06:30:10Z', input_tokens: 70_000, cache_read_tokens: 50_000, output_tokens: 200 },
+      // Simultaneous context_reset (< 65%) + idle_timeout (>= 300s), same model -> context_reset wins
+      { step_index: 4, type: 'PLANNER_RESPONSE', model: 'claude-opus-5-5-high', created_at: '2026-12-10T07:00:10Z', input_tokens: 45_000, cache_read_tokens: 0, output_tokens: 200 },
+    ]),
+    VALID_UUID,
+    TEST_CONFIG,
+  );
+  assert.equal(tieReport.steps[1].cache_miss_cause, 'model_switch');
+  assert.equal(tieReport.steps[3].cache_miss_cause, 'context_reset');
+});
+
+test('GC-08 (v1.0.2): Idle Indicator helper, live tick, Steps/Chart warning badges, and Warm-Cache Handoff tip', () => {
+  const html = readFileSync(new URL('../sidecars/pulse/index.html', import.meta.url), 'utf8');
+
+  const idleFnMatch = html.match(/function computeIdleState\(lastStepTsSec, activeModel, currentContext, nowMs = Date\.now\(\)\) \{([\s\S]*?)\r?\n      \}/);
+  assert.ok(idleFnMatch, 'index.html must define computeIdleState()');
+  const computeIdleState = new Function(
+    'lastStepTsSec',
+    'activeModel',
+    'currentContext',
+    'nowMs = Date.now()',
+    idleFnMatch[1],
+  );
+
+  const baseSec = 1_700_000_000;
+  // < 60s -> hidden (empty label), no warn
+  const fresh = computeIdleState(baseSec, 'claude-opus-5-5-high', 150_000, (baseSec + 40) * 1000);
+  assert.equal(fresh.label, '');
+  assert.equal(fresh.warn, false);
+
+  // Heavy Claude session idle 6m -> warns
+  const claudeWarn = computeIdleState(baseSec, 'claude-opus-5-5-high', 120_000, (baseSec + 360) * 1000);
+  assert.equal(claudeWarn.label, 'Nghỉ: 6p');
+  assert.equal(claudeWarn.warn, true);
+  assert.match(claudeWarn.hint, /mở phiên mới/i);
+
+  // Heavy Gemini session idle 8m -> label only, no warn (< 10m)
+  const geminiOk = computeIdleState(baseSec, 'gemini-4-neon-high', 120_000, (baseSec + 480) * 1000);
+  assert.equal(geminiOk.label, 'Nghỉ: 8p');
+  assert.equal(geminiOk.warn, false);
+
+  // Heavy Gemini session idle 13m -> warns (>= 10m empirically validated on live transcript)
+  const geminiWarn = computeIdleState(baseSec, 'gemini-4-neon-high', 120_000, (baseSec + 780) * 1000);
+  assert.equal(geminiWarn.label, 'Nghỉ: 13p');
+  assert.equal(geminiWarn.warn, true);
+
+  // Light session (40K) idle 115m -> label 1h55p, no false alarm
+  const lightIdle = computeIdleState(baseSec, 'gemini-4-neon-high', 40_000, (baseSec + 6900) * 1000);
+  assert.equal(lightIdle.label, 'Nghỉ: 1h55p');
+  assert.equal(lightIdle.warn, false);
+
+  // Invalid timestamp -> safe empty state
+  const badTs = computeIdleState(0, 'gemini-4-neon-high', 200_000, (baseSec + 5000) * 1000);
+  assert.equal(badTs.label, '');
+  assert.equal(badTs.warn, false);
+
+  // Live tick updates Idle Indicator even when transcript is unchanged
+  assert.match(html, /function updateIdleIndicator\(/);
+  assert.match(html, /setInterval\([\s\S]*?updateIdleIndicator\(\)/);
+
+  // Steps & Chart warning badges + Cache Hygiene chips
+  assert.match(html, /⚠ Mất cache/);
+  assert.match(html, /⚠ Đổi model/);
+  assert.match(html, /Gãy cache:/);
+
+  // Warm-cache Handoff tip in both analyzer.mjs and index.html
+  const analyzerSrc = readFileSync(new URL('../sidecars/pulse/analyzer.mjs', import.meta.url), 'utf8');
+  assert.match(analyzerSrc, /cache còn nóng/i);
+  assert.match(html, /cache còn nóng/i);
+});
+
+test('GC-09 (v1.0.2 -> v3.0): Safe File Handoff preset avoids blind overwrite and SKILL.md guards IDE/VS Code pill', () => {
+  const html = readFileSync(new URL('../sidecars/pulse/index.html', import.meta.url), 'utf8');
+  assert.match(html, /function buildHandoffPrompt\(/);
+
+  const skillMd = readFileSync(new URL('../skills/session-health/SKILL.md', import.meta.url), 'utf8');
+  assert.match(skillMd, /cache_miss_count/);
+  assert.match(skillMd, /model_switch_count/);
+  assert.match(skillMd, /IDE.*VS Code|VS Code.*IDE/i);
+  assert.match(skillMd, /do not include|omit|must not/i);
+});
+
+test('v1.2 UI (GC-UI-01..05 & FM-UI-01..04): Compact/Detail toggle, DOM runtime harness, localStorage fallback, live tick, and XSS escaping', async () => {
+  const html = readFileSync(new URL('../sidecars/pulse/index.html', import.meta.url), 'utf8');
+
+  // 1. Extract and unit-test pure helpers directly
+  const extractFn = (name) => {
+    const startIdx = html.indexOf(`function ${name}(`);
+    assert.notEqual(startIdx, -1, `index.html must define ${name}()`);
+    const braceStart = html.indexOf('{', startIdx);
+    let depth = 0;
+    for (let i = braceStart; i < html.length; i++) {
+      if (html[i] === '{') depth += 1;
+      else if (html[i] === '}') {
+        depth -= 1;
+        if (depth === 0) return html.slice(startIdx, i + 1);
+      }
+    }
+    throw new Error(`Unbalanced braces for ${name}()`);
+  };
+
+  const normalizeViewMode = new Function(`return (${extractFn('normalizeViewMode')})`)();
+  assert.equal(normalizeViewMode('compact'), 'compact');
+  assert.equal(normalizeViewMode('detail'), 'detail');
+  assert.equal(normalizeViewMode(undefined), 'compact');
+  assert.equal(normalizeViewMode('invalid-mode'), 'compact');
+
+  const buildCompactModel = new Function(
+    'data',
+    'zoneInfo',
+    'idleInfo',
+    `${extractFn('fmtTok')}\n${extractFn('optStateTone')}\n${extractFn('pctOfWin')}\n${extractFn('fmtPctUsed')}\n${extractFn('buildCompactModel')}\nreturn buildCompactModel(data, zoneInfo, idleInfo);`,
+  );
+
+  // FM-UI-01: Empty session & compacted session (base > curr) never produce NaN or > 100% bar
+  const emptyModel = buildCompactModel(
+    { context_window: 1_000_000, ctx_window_pct: 0, totals: {}, optimum: {}, turns: [], steps: [] },
+    { zone: 'green', label: 'Ngữ cảnh nhẹ', advice: 'OK', effWarn: 150_000, effCrit: 300_000 },
+    { label: '', warn: false, hint: '' },
+  );
+  assert.equal(emptyModel.bar.basePct, 0);
+  assert.equal(emptyModel.bar.growthPct, 0);
+  assert.equal(emptyModel.bar.freePct, 100);
+  assert.equal(emptyModel.topTurns.length, 0);
+
+  const compactedModel = buildCompactModel(
+    {
+      context_window: 200_000,
+      ctx_window_pct: 15,
+      totals: { base_context: 100_000, current_context: 30_000, session_growth: -70_000, cache_hit_pct: 0 },
+      optimum: { score: 80, state: 'ok', label: 'Ổn định' },
+      turns: [],
+      steps: [],
+    },
+    { zone: 'green', label: 'Ngữ cảnh nhẹ', advice: 'OK', effWarn: 150_000, effCrit: 180_000 },
+    { label: '', warn: false, hint: '' },
+  );
+  assert.equal(compactedModel.bar.basePct + compactedModel.bar.growthPct + compactedModel.bar.freePct, 100);
+  assert.equal(compactedModel.bar.growthPct, 0);
+
+  // Turn context impact uses net/positive delta_context from steps instead of confusing 5.19M cumulative tool-step sum
+  const deltaModel = buildCompactModel(
+    {
+      context_window: 1_000_000,
+      ctx_window_pct: 25,
+      totals: { base_context: 22_700, current_context: 250_800, session_growth: 228_100, cache_hit_pct: 84.9 },
+      optimum: { score: 48, state: 'near', label: 'Sắp tới hạn', recent_cache_pct: 85 },
+      steps: [
+        { step_index: 1, turn_index: 1, has_usage: true, delta_context: 22_700 },
+        { step_index: 2, turn_index: 2, has_usage: true, delta_context: 40_000 },
+        { step_index: 3, turn_index: 6, has_usage: true, delta_context: 55_000 },
+        { step_index: 4, turn_index: 6, has_usage: true, delta_context: 55_500 },
+      ],
+      turns: [
+        { turn_index: 1, step_count: 1, total_tokens: 23_000, uncached_input_tokens: 22_700, output_tokens: 300, text: 'First turn' },
+        { turn_index: 2, step_count: 1, total_tokens: 60_000, uncached_input_tokens: 40_000, output_tokens: 400, text: 'Second turn' },
+        { turn_index: 6, step_count: 25, total_tokens: 5_190_000, uncached_input_tokens: 110_000, output_tokens: 5_000, text: 'Multi-tool turn' },
+      ],
+    },
+    { zone: 'yellow', label: 'Ngữ cảnh cao', advice: 'Theo dõi', effWarn: 150_000, effCrit: 300_000 },
+    { label: 'Nghỉ: 9p', warn: false, hint: '' },
+  );
+  assert.equal(deltaModel.topTurns[0].turn_index, 6);
+  assert.equal(deltaModel.topTurns[0].context_delta, 110_500);
+  assert.equal(deltaModel.topTurns[0].cum_tokens, 5_190_000);
+  assert.equal(deltaModel.topTurns[0].step_count, 25);
+
+  // M3: Turn with 0 context_delta (e.g. post-/compact shrink) must not appear in Top 3 context-growth turns
+  const postCompactTurnModel = buildCompactModel(
+    {
+      context_window: 1_000_000,
+      ctx_window_pct: 6,
+      totals: { base_context: 100_000, current_context: 60_000, session_growth: -40_000, cache_hit_pct: 0 },
+      optimum: { score: 90, state: 'ok', label: 'Ổn định' },
+      steps: [
+        { step_index: 1, turn_index: 1, has_usage: true, delta_context: 100_000 },
+        { step_index: 2, turn_index: 2, has_usage: true, delta_context: -40_000 },
+      ],
+      turns: [
+        { turn_index: 1, step_count: 1, total_tokens: 100_400, uncached_input_tokens: 100_000, output_tokens: 400, text: 'Turn 1' },
+        { turn_index: 2, step_count: 1, total_tokens: 60_300, uncached_input_tokens: 60_000, output_tokens: 300, text: 'Compact turn' },
+      ],
+    },
+    { zone: 'green', label: 'Ngữ cảnh nhẹ', advice: 'OK', effWarn: 150_000, effCrit: 300_000 },
+  );
+  assert.equal(postCompactTurnModel.topTurns.length, 1);
+  assert.equal(postCompactTurnModel.topTurns[0].turn_index, 1);
+  assert.equal(postCompactTurnModel.breakdownRows[0].label, 'Sau /compact');
+
+  // 2. Full DOM runtime harness executing the real inline <script> from index.html
+  function createUiHarness({ initialStorage = {}, throwStorage = false, sessionPayload }) {
+    const storageMap = new Map(Object.entries(initialStorage));
+    const elements = new Map();
+    const intervals = [];
+    const clipboardCalls = [];
+    let currentPayload = sessionPayload;
+
+    function makeClassList(el) {
+      const set = new Set();
+      return {
+        add: (...cls) => cls.forEach((c) => set.add(c)),
+        remove: (...cls) => cls.forEach((c) => set.delete(c)),
+        toggle: (c, force) => {
+          if (force === undefined) {
+            if (set.has(c)) set.delete(c);
+            else set.add(c);
+          } else if (force) set.add(c);
+          else set.delete(c);
+        },
+        contains: (c) => set.has(c),
+      };
+    }
+
+    function makeEl(id = '', dataset = {}) {
+      const attrs = new Map();
+      const listeners = new Map();
+      let _innerHTML = '';
+      const el = {
+        id,
+        dataset: { ...dataset },
+        style: {
+          props: new Map(),
+          setProperty(k, v) { this.props.set(k, String(v)); },
+          removeProperty(k) { this.props.delete(k); },
+        },
+        hidden: false,
+        disabled: false,
+        open: false,
+        value: '',
+        textContent: '',
+        title: '',
+        scrollTop: 0,
+        children: [],
+        className: '',
+        setAttribute(k, v) { attrs.set(k, String(v)); },
+        getAttribute(k) { return attrs.get(k) ?? null; },
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        dispatchClick(targetEl = el) {
+          for (const fn of listeners.get('click') || []) {
+            fn({ target: targetEl });
+          }
+        },
+        querySelectorAll(sel) {
+          const m = sel.match(/\[([^\]=]+)\]/);
+          if (m) return el.children.filter((c) => Object.hasOwn(c.dataset, 'viewMode') || c.className.includes('seg-btn'));
+          const cls = sel.startsWith('.') ? sel.slice(1) : sel;
+          return el.children.filter((c) => c.className.split(/\s+/).includes(cls));
+        },
+        closest(sel) {
+          if (sel === '[data-view-mode]' && el.dataset.viewMode) return el;
+          if (sel === '.seg-btn' && (el.className.includes('seg-btn') || el.dataset.themeMode)) return el;
+          if (sel === '.tab-btn' && el.dataset.tab) return el;
+          if (sel === '.preset-dot' && el.dataset.preset) return el;
+          return null;
+        },
+        focus() {},
+        select() {},
+        scrollIntoView() {},
+        contains() { return false; },
+      };
+      el.classList = makeClassList(el);
+      Object.defineProperty(el, 'innerHTML', {
+        get() { return _innerHTML; },
+        set(v) {
+          _innerHTML = String(v ?? '');
+          for (const m of _innerHTML.matchAll(/\bid="([A-Za-z0-9_-]+)"/g)) {
+            if (!elements.has(m[1])) elements.set(m[1], makeEl(m[1]));
+          }
+        },
+      });
+      if (id) elements.set(id, el);
+      return el;
+    }
+
+    const ids = [
+      'liveDot', 'viewModeBar', 'modelBadge', 'btnRefresh', 'stateBanner', 'appView',
+      'compactView', 'compactHeader', 'compactMetaBar', 'compactIdleBadge', 'compactBar', 'compactCols',
+      'compactIdleHint', 'compactFooterHint', 'btnCopyHandoffCompact', 'btnGoDetail',
+      'detailView', 'statusHeader', 'statusRing', 'statusHeroInfo', 'statusBody',
+      'btnCopyHandoff', 'copyFeedback', 'copyFallbackBox', 'accDetails', 'trendBadge',
+      'chartSvgHost', 'chartTip', 'tabsBar', 'tabPanel', 'settingsMeta',
+      'inpPerfWarn', 'inpPerfCrit', 'btnApplyThresholds', 'btnResetThresholds',
+      'settingsMsg', 'themeModeBar', 'accentPresetBar', 'inpAccentColor',
+      'inpColorCache', 'inpColorNew', 'inpColorOut', 'btnResetAppearance',
+    ];
+    for (const id of ids) makeEl(id);
+
+    const compactBtn = makeEl('', { viewMode: 'compact' });
+    compactBtn.className = 'seg-btn';
+    const detailBtn = makeEl('', { viewMode: 'detail' });
+    detailBtn.className = 'seg-btn';
+    elements.get('viewModeBar').children = [compactBtn, detailBtn];
+
+    const themeDarkBtn = makeEl('', { themeMode: 'dark' });
+    themeDarkBtn.className = 'seg-btn';
+    const themeAutoBtn = makeEl('', { themeMode: 'auto' });
+    themeAutoBtn.className = 'seg-btn';
+    elements.get('themeModeBar').children = [themeAutoBtn, themeDarkBtn];
+
+    const rootEl = makeEl('html');
+    const bodyEl = makeEl('body');
+    const doc = {
+      hidden: false,
+      activeElement: null,
+      documentElement: rootEl,
+      body: bodyEl,
+      head: makeEl('head'),
+      getElementById: (id) => elements.get(id) || null,
+      createElement: () => makeEl(),
+    };
+
+    const localStorageMock = {
+      getItem(k) {
+        if (throwStorage) throw new Error('Storage blocked');
+        return storageMap.has(k) ? storageMap.get(k) : null;
+      },
+      setItem(k, v) {
+        if (throwStorage) throw new Error('Storage blocked');
+        storageMap.set(k, String(v));
+      },
+      removeItem(k) {
+        if (throwStorage) throw new Error('Storage blocked');
+        storageMap.delete(k);
+      },
+    };
+
+    const scriptBody = html.match(/<script>([\s\S]*?)<\/script>/i)[1];
+    const sandbox = {
+      window: {
+        sidecar: {
+          conversationId: VALID_UUID,
+          async fetch() {
+            return { ok: true, async json() { return currentPayload; } };
+          },
+        },
+        matchMedia: () => ({ matches: false, addEventListener() {} }),
+      },
+      document: doc,
+      location: { search: '' },
+      localStorage: localStorageMock,
+      navigator: {
+        clipboard: {
+          async writeText(txt) { clipboardCalls.push(txt); },
+        },
+      },
+      getComputedStyle: () => ({ getPropertyValue: () => '', backgroundColor: '' }),
+      setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
+      setTimeout: (fn) => { return { fn }; },
+      clearTimeout: () => {},
+      URLSearchParams,
+      Date,
+      Math,
+      Number,
+      String,
+      Boolean,
+      Array,
+      Set,
+      Object,
+      JSON,
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(scriptBody, sandbox);
+
+    return {
+      elements,
+      storageMap,
+      intervals,
+      clipboardCalls,
+      rootEl,
+      compactBtn,
+      detailBtn,
+      themeDarkBtn,
+      setPayload(next) { currentPayload = next; },
+    };
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const samplePayload = {
+    ok: true,
+    session_id: VALID_UUID,
+    title: 'UI Runtime Check',
+    title_source: 'api',
+    primary_model: 'gemini-4-hydrogen-high',
+    last_model: 'gemini-4-hydrogen-high',
+    models: [{ model: 'gemini-4-hydrogen-high' }],
+    context_window: 1_000_000,
+    ctx_window_pct: 25,
+    perf_warn: 150_000,
+    perf_crit: 300_000,
+    config_perf_warn: 150_000,
+    config_perf_crit: 300_000,
+    user_turn_count: 4,
+    model_step_count: 10,
+    tool_call_count: 6,
+    error_count: 0,
+    cache_miss_count: 0,
+    tokens_reloaded_by_miss: 0,
+    model_switch_count: 0,
+    cache_miss_events: [],
+    last_step_timestamp: nowSec - 720, // 12m idle
+    totals: {
+      base_context: 50_000,
+      current_context: 250_000,
+      session_growth: 200_000,
+      cache_hit_pct: 90,
+      tokens_saved_by_cache: 450_000,
+    },
+    optimum: { score: 85, state: 'ok', label: 'Tối ưu', reason: 'Ngữ cảnh cao, cache ổn định' },
+    token_trend: { trend_label: 'Tăng đều', mean_tokens: 25_000 },
+    steps: [
+      { step_index: 1, turn_index: 1, has_usage: true, delta_context: 50_000 },
+      { step_index: 2, turn_index: 2, has_usage: true, delta_context: 120_000 },
+      { step_index: 3, turn_index: 3, has_usage: true, delta_context: 60_000 },
+      { step_index: 4, turn_index: 4, has_usage: true, delta_context: 20_000 },
+    ],
+    turns: [
+      { turn_index: 1, step_index: 1, step_count: 1, total_tokens: 60_000, uncached_input_tokens: 50_000, output_tokens: 500, text: 'Turn one' },
+      { turn_index: 2, step_index: 2, step_count: 15, total_tokens: 5_190_000, uncached_input_tokens: 120_000, output_tokens: 2_000, text: 'Heavy turn two' },
+      { turn_index: 3, step_index: 3, step_count: 1, total_tokens: 120_000, uncached_input_tokens: 60_000, output_tokens: 500, text: 'Turn three' },
+      { turn_index: 4, step_index: 4, step_count: 1, total_tokens: 40_000, uncached_input_tokens: 20_000, output_tokens: 300, text: 'Turn four' },
+    ],
+    tools: [],
+  };
+
+  // GC-UI-01 & GC-UI-02: Default compact, breakdown rows, deduplicated Sức khỏe chip, view switch + persistence
+  const h1 = createUiHarness({ sessionPayload: samplePayload });
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(h1.elements.get('compactView').hidden, false);
+  assert.equal(h1.elements.get('detailView').hidden, true);
+  assert.equal(h1.compactBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(h1.detailBtn.getAttribute('aria-pressed'), 'false');
+
+  assert.match(h1.elements.get('compactMetaBar').innerHTML, /4 lượt · 10 bước · 6 tools/);
+  const compactBarHtml = h1.elements.get('compactBar').innerHTML;
+  assert.match(compactBarHtml, /250\.0K[\s\S]*?1\.00M[\s\S]*?\(25%\)/);
+  assert.match(compactBarHtml, /Cache\s*90%[\s\S]*?Khỏe\s*85\/100/);
+  assert.doesNotMatch(compactBarHtml, /ctx-bar-legend/, 'Round 3 compact bar must omit redundant bottom legend');
+
+  const compactColsHtml = h1.elements.get('compactCols').innerHTML;
+  assert.doesNotMatch(compactColsHtml, /Trạng thái phiên|compact-col-left[\s\S]*?stat-row/, 'Round 3 compact view must remove 4-row Trạng thái phiên column');
+  assert.match(compactColsHtml, /<th>Hạng mục<\/th>[\s\S]*?<th class="num">Tokens<\/th>[\s\S]*?<th class="pct">%<\/th>/);
+  assert.match(compactColsHtml, /Nền Step 1[\s\S]*?50\.0K[\s\S]*?5%/);
+  assert.match(compactColsHtml, /Phát sinh[\s\S]*?\+200\.0K[\s\S]*?20%/);
+  assert.match(compactColsHtml, /Còn trống[\s\S]*?750\.0K[\s\S]*?75%/);
+  assert.match(compactColsHtml, /#2[\s\S]*?Heavy turn two[\s\S]*?\+120\.0K/);
+  assert.doesNotMatch(compactColsHtml, />5\.19M</, 'Top turns must display context growth delta instead of cumulative 5.19M');
+
+  // Round 3 ultra-compact 1-line footer cue (no multi-line prose)
+  assert.equal(h1.elements.get('compactFooterHint').textContent, 'Sắp tới hạn');
+  assert.match(h1.elements.get('compactFooterHint').title, /Ngữ cảnh/);
+
+  // Detail view has Sức khỏe: 85/100 only once (in statusHeroInfo, not duplicated in statusBody .diag-chips)
+  assert.match(h1.elements.get('statusHeroInfo').innerHTML, /Sức khỏe:\s*85\/100/);
+  assert.doesNotMatch(h1.elements.get('statusBody').innerHTML, /Sức khỏe:/);
+
+  // Click Detail toggle -> persists 'detail' and switches views
+  h1.elements.get('viewModeBar').dispatchClick(h1.detailBtn);
+  assert.equal(h1.elements.get('compactView').hidden, true);
+  assert.equal(h1.elements.get('detailView').hidden, false);
+  assert.equal(h1.storageMap.get('sessionPulse.viewMode.v1'), 'detail');
+
+  // Reload with saved 'detail' -> restores Detail view
+  const hReload = createUiHarness({
+    initialStorage: { 'sessionPulse.viewMode.v1': 'detail' },
+    sessionPayload: samplePayload,
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(hReload.elements.get('compactView').hidden, true);
+  assert.equal(hReload.elements.get('detailView').hidden, false);
+
+  // FM-UI-02: Blocked or corrupted localStorage falls back safely to 'compact'
+  const hGarbage = createUiHarness({
+    initialStorage: { 'sessionPulse.viewMode.v1': 'hacked' },
+    sessionPayload: samplePayload,
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(hGarbage.elements.get('compactView').hidden, false);
+  assert.equal(hGarbage.elements.get('detailView').hidden, true);
+
+  const hBlocked = createUiHarness({ throwStorage: true, sessionPayload: samplePayload });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(hBlocked.elements.get('compactView').hidden, false);
+
+  // GC-UI-03 & FM-UI-03: Live tick 3s updates idle badge & hint in BOTH views, Copy Handoff works in Compact view
+  const warnPayload = {
+    ...samplePayload,
+    cache_miss_count: 2,
+    tokens_reloaded_by_miss: 160_000,
+    model_switch_count: 1,
+    cache_miss_events: [{ step_index: 3, label: 'Nghỉ 12p', reloaded_tokens: 160_000 }],
+    totals: { ...samplePayload.totals, current_context: 150_000, session_growth: 100_000, cache_hit_pct: 45 },
+  };
+  const hWarn = createUiHarness({ sessionPayload: warnPayload });
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(hWarn.intervals.length, 1);
+  assert.equal(hWarn.intervals[0].ms, 3000);
+  hWarn.intervals[0].fn(); // Trigger 3s tick manually
+  assert.equal(hWarn.elements.get('compactIdleBadge').textContent, 'Nghỉ: 12p');
+  assert.match(hWarn.elements.get('compactIdleBadge').className, /yellow/);
+  assert.equal(hWarn.elements.get('compactIdleBadge').hidden, false);
+  assert.equal(hWarn.elements.get('compactIdleHint').hidden, false);
+  assert.equal(hWarn.elements.get('idleBadge').textContent, 'Nghỉ: 12p');
+  assert.equal(hWarn.elements.get('idleHint').hidden, false);
+  assert.match(hWarn.elements.get('compactCols').innerHTML, /Gãy cache[\s\S]*?2 lần[\s\S]*?160\.0K/);
+  assert.match(hWarn.elements.get('compactCols').innerHTML, /Đổi model[\s\S]*?1 lần/);
+
+  hWarn.elements.get('btnCopyHandoffCompact').dispatchClick();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(hWarn.clipboardCalls.length, 1);
+  assert.ok(hWarn.clipboardCalls[0].length > 20, 'Copy Handoff must copy non-empty prompt');
+  assert.equal(hWarn.elements.get('btnCopyHandoffCompact').textContent, '✓ Đã copy!');
+
+  // #btnGoDetail switches to Detail and opens #accDetails, and Detail #btnCopyHandoff works too
+  hWarn.elements.get('btnGoDetail').dispatchClick();
+  assert.equal(hWarn.elements.get('detailView').hidden, false);
+  assert.equal(hWarn.elements.get('accDetails').open, true);
+  hWarn.elements.get('btnCopyHandoff').dispatchClick();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(hWarn.clipboardCalls.length, 2);
+
+  // GC-UI-05: Theme dark mode & custom threshold perfCrit transition (Ngữ cảnh cao -> Ngữ cảnh quá tải) sync to both views
+  h1.elements.get('themeModeBar').dispatchClick(h1.themeDarkBtn);
+  assert.equal(h1.rootEl.dataset.pulseTone, 'dark');
+  assert.match(h1.elements.get('compactMetaBar').innerHTML, /Ngữ cảnh cao/);
+  h1.elements.get('inpPerfWarn').value = '100000';
+  h1.elements.get('inpPerfCrit').value = '200000';
+  h1.elements.get('btnApplyThresholds').dispatchClick();
+  assert.match(h1.elements.get('compactMetaBar').innerHTML, /Ngữ cảnh quá tải/);
+  assert.match(h1.elements.get('compactBar').innerHTML, /Cảnh báo 100\.0K · Quá tải 200\.0K/);
+  assert.equal(h1.elements.get('compactFooterHint').textContent, 'Mở phiên mới');
+  assert.match(h1.elements.get('statusHeroInfo').innerHTML, /Ngữ cảnh quá tải/);
+  assert.match(h1.elements.get('statusBody').innerHTML, /Quá tải ≥ 200\.0K/);
+
+  // FM-UI-V3-01: Empty session renders Cache — · Khỏe 100/100 cleanly without NaN
+  const emptyHarness = createUiHarness({
+    sessionPayload: {
+      ok: true,
+      session_id: VALID_UUID,
+      title: 'Empty Check',
+      title_source: 'prompt',
+      primary_model: 'gemini-4-hydrogen-high',
+      last_model: 'gemini-4-hydrogen-high',
+      models: [],
+      context_window: 1_000_000,
+      ctx_window_pct: 0,
+      perf_warn: 150_000,
+      perf_crit: 300_000,
+      user_turn_count: 0,
+      model_step_count: 0,
+      tool_call_count: 0,
+      error_count: 0,
+      totals: { base_context: 0, current_context: 0, session_growth: 0, cache_hit_pct: 0, tokens_saved_by_cache: 0 },
+      optimum: { score: 100, state: 'wait', label: 'Mới bắt đầu', reason: '' },
+      token_trend: {},
+      steps: [],
+      turns: [],
+      tools: [],
+    },
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.match(emptyHarness.elements.get('compactBar').innerHTML, /Cache\s*—[\s\S]*?Khỏe\s*100\/100/);
+  assert.equal(emptyHarness.elements.get('compactFooterHint').textContent, 'Còn thoáng');
+
+  // FM-UI-04: XSS payloads in title, turns, optimum reason/label are escaped cleanly
+  const xssPayload = {
+    ...samplePayload,
+    title: '<script>alert(1)</script>',
+    primary_model: '<img src=x onerror=alert(3)>',
+    last_model: '<img src=x onerror=alert(3)>',
+    models: [{ model: '<img src=x onerror=alert(3)>' }],
+    optimum: { score: 70, state: 'near', label: '"><img src=x onerror=alert(2)>', reason: '<b>bad</b>' },
+    turns: [{ turn_index: 1, step_index: 1, total_tokens: 50_000, text: '<script>evil()</script>' }],
+  };
+  const hXss = createUiHarness({ sessionPayload: xssPayload });
+  await new Promise((r) => setTimeout(r, 15));
+  for (const id of ['compactHeader', 'compactMetaBar', 'compactBar', 'compactCols', 'statusHeader', 'statusHeroInfo', 'statusBody']) {
+    const rendered = hXss.elements.get(id).innerHTML;
+    assert.doesNotMatch(rendered, /<script\b|<img\b|<b>/i, `FM-UI-04: unescaped HTML leaked in #${id}`);
+  }
+  assert.match(hXss.elements.get('compactHeader').innerHTML, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+
+  // I1: .ctx-bar-head keeps proportional stats at 11.5px (without mono) so 340px panel stays on 1 row
+  assert.match(html, /\.ctx-bar-head\s*\{[\s\S]*?font-size:\s*11\.5px/);
+  assert.match(html, /\.ctx-bar-stats\s*\{[\s\S]*?font-variant-numeric:\s*tabular-nums/);
+  assert.doesNotMatch(html, /class="ctx-bar-stats mono"/);
+
+  // GC-UI-04 & V3.1 1-column flat layout contracts: single-column Context usage table + bottom Top 3, [hidden] overrides .pill inline-flex, Detail .detail-model-row nowrap
+  assert.match(html, /overflow-x:\s*hidden/);
+  assert.match(html, /\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}/);
+  assert.match(html, /@media\s*\(max-width:\s*380px\)/);
+  assert.match(html, /@media\s*\(max-width:\s*319px\)\s*\{[\s\S]*?\.compact-footer\s+\.link-btn\s*\{[\s\S]*?margin-left:\s*auto/);
+  assert.match(html, /\.detail-model-row\s*\{[\s\S]*?flex-wrap:\s*nowrap/);
+  assert.match(html, /\.compact-cols\s*\{[\s\S]*?flex-direction:\s*column/);
+  assert.match(html, /\.compact-col-right\s*\{[\s\S]*?border-top:\s*1px solid var\(--border\)/);
+  assert.match(html, /\.model-pill\s*\{[\s\S]*?text-overflow:\s*ellipsis/);
+  assert.match(html, /class="detail-model-row"[\s\S]*?id="modelBadge"[\s\S]*?class="hero-action"[\s\S]*?id="btnCopyHandoff"[\s\S]*?class="hero"/);
+  assert.doesNotMatch(html, /id="compactFooterAdvice"|class="compact-footer-left"|Chi tiết:\s*<\/div>\s*<div class="stat-row">/, 'Round 3 removes verbose compact footer prose');
+  assert.match(html, /id="btnGoDetail"[^>]*>Chi tiết →<\/button>/);
+});
+
+test('GC-H01..H05 & FM-H01..H05 (v2.1): Read-only multi-session history scanner, averages, caching, edge cases, and security guards', async () => {
+  const { mkdirSync, utimesSync } = await import('node:fs');
+
+  // FM-H04: limit clamping [1..10], default 8
+  assert.equal(clampHistoryLimit(undefined), 8);
+  assert.equal(clampHistoryLimit('abc'), 8);
+  assert.equal(clampHistoryLimit(0), 8);
+  assert.equal(clampHistoryLimit(-5), 8);
+  assert.equal(clampHistoryLimit(5), 5);
+  assert.equal(clampHistoryLimit(10), 10);
+  assert.equal(clampHistoryLimit(9999), 10);
+
+  // FM-H01: Missing or empty brain directory returns empty list without crashing
+  const missingRes = await scanRecentSessions(
+    [{ name: 'antigravity', dir: join(tmpdir(), 'pulse-nonexistent-brain-dir-99999') }],
+    { limit: 5, config: TEST_CONFIG },
+  );
+  assert.equal(missingRes.ok, true);
+  assert.deepEqual(missingRes.sessions, []);
+  assert.equal(missingRes.summary.count, 0);
+  assert.equal(missingRes.summary.prev_avg_base_context, null);
+  assert.equal(missingRes.summary.base_delta_pct, null);
+
+  // Build temp multi-source brain dir with 12 valid sessions + junk dirs + 0-byte file + duplicate UUID + 0-token session
+  const root = mkdtempSync(join(tmpdir(), 'pulse-history-'));
+  try {
+    const brainA = join(root, 'antigravity', 'brain');
+    const brainB = join(root, 'antigravity-cli', 'brain');
+    mkdirSync(brainA, { recursive: true });
+    mkdirSync(brainB, { recursive: true });
+
+    const makeUuid = (n) => `11111111-2222-4333-8444-${String(n).padStart(12, '0')}`;
+    const baseTimeSec = 1_760_000_000;
+
+    // 12 valid sessions in brainA with increasing mtime (session 12 is newest)
+    for (let i = 1; i <= 12; i++) {
+      const id = makeUuid(i);
+      const logDir = join(brainA, id, '.system_generated', 'logs');
+      mkdirSync(logDir, { recursive: true });
+      const filePath = join(logDir, 'transcript.jsonl');
+      const baseTok = i === 12 ? 20_000 : i === 11 ? 30_000 : 20_000;
+      const peakTok = i === 12 ? 320_000 : i === 11 ? 180_000 : 80_000;
+      writeFileSync(
+        filePath,
+        makeJsonl([
+          { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-10T06:00:00Z', content: `Session #${i}` },
+          {
+            step_index: 1,
+            type: 'PLANNER_RESPONSE',
+            model: 'gemini-4-neon-high',
+            created_at: '2026-12-10T06:00:02Z',
+            input_tokens: baseTok,
+            cache_read_tokens: 0,
+            output_tokens: 500,
+          },
+          {
+            step_index: 2,
+            type: 'PLANNER_RESPONSE',
+            model: 'gemini-4-neon-high',
+            created_at: '2026-12-10T06:00:05Z',
+            input_tokens: Math.max(0, peakTok - baseTok),
+            cache_read_tokens: baseTok,
+            output_tokens: 500,
+          },
+        ]),
+        'utf8',
+      );
+      const mtime = baseTimeSec + i * 60;
+      utimesSync(filePath, mtime, mtime);
+    }
+
+    // FM-H02: Junk directories & empty 0-byte transcript must be ignored silently
+    mkdirSync(join(brainA, '.DS_Store'), { recursive: true });
+    mkdirSync(join(brainA, 'not-a-uuid', '.system_generated', 'logs'), { recursive: true });
+    writeFileSync(join(brainA, 'not-a-uuid', '.system_generated', 'logs', 'transcript.jsonl'), '{}\n', 'utf8');
+    const emptyUuid = makeUuid(99);
+    mkdirSync(join(brainA, emptyUuid, '.system_generated', 'logs'), { recursive: true });
+    writeFileSync(join(brainA, emptyUuid, '.system_generated', 'logs', 'transcript.jsonl'), '', 'utf8');
+
+    // FM-H06: Subagent transcript (no USER_INPUT -> user_turn_count = 0, low ~12K base) with newest mtime must be excluded
+    const subagentUuid = makeUuid(98);
+    const subagentDir = join(brainA, subagentUuid, '.system_generated', 'logs');
+    mkdirSync(subagentDir, { recursive: true });
+    const subagentPath = join(subagentDir, 'transcript.jsonl');
+    writeFileSync(
+      subagentPath,
+      makeJsonl([
+        {
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          created_at: '2026-12-10T06:00:02Z',
+          input_tokens: 12_000,
+          cache_read_tokens: 0,
+          output_tokens: 400,
+        },
+      ]),
+      'utf8',
+    );
+    const subagentMtime = baseTimeSec + 13 * 60; // newer than #12
+    utimesSync(subagentPath, subagentMtime, subagentMtime);
+
+    // FM-H05: Duplicate UUID in brainB with newer mtime overrides brainA
+    const dupId = makeUuid(10);
+    const dupDir = join(brainB, dupId, '.system_generated', 'logs');
+    mkdirSync(dupDir, { recursive: true });
+    const dupPath = join(dupDir, 'transcript.jsonl');
+    writeFileSync(
+      dupPath,
+      makeJsonl([
+        { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-10T06:00:00Z', content: '<img src=x onerror=alert(1)>' },
+        {
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          created_at: '2026-12-10T06:00:02Z',
+          input_tokens: 20_000,
+          cache_read_tokens: 0,
+          output_tokens: 400,
+        },
+        {
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          created_at: '2026-12-10T06:00:05Z',
+          input_tokens: 60_000,
+          cache_read_tokens: 20_000,
+          output_tokens: 400,
+        },
+      ]),
+      'utf8',
+    );
+    const newerMtime = baseTimeSec + 11 * 60 + 30; // between #11 and #12
+    utimesSync(dupPath, newerMtime, newerMtime);
+
+    // GC-H01 & GC-H04: Track actual readReport calls — only top 5 files are read; second call hits cache
+    const readIds = [];
+    const memo = new Map();
+    const cachedReader = async (cand) => {
+      const key = `${cand.session_id}|${cand.mtime_ms}:${cand.size}`;
+      if (memo.has(key)) return memo.get(key);
+      readIds.push(cand.session_id);
+      const rep = await analyzeTranscriptFile(cand.path, cand.session_id, TEST_CONFIG);
+      memo.set(key, rep);
+      return rep;
+    };
+
+    const sources = [
+      { name: 'antigravity', dir: brainA },
+      { name: 'antigravity-cli', dir: brainB },
+    ];
+    const currentId = makeUuid(12);
+    const res1 = await scanRecentSessions(sources, {
+      limit: 5,
+      currentSessionId: currentId,
+      config: TEST_CONFIG,
+      readReport: cachedReader,
+    });
+
+    assert.equal(res1.ok, true);
+    assert.equal(res1.limit, 5);
+    assert.equal(res1.sessions.length, 5);
+    assert.equal(readIds.length, 6, 'GC-H01 + FM-H06: Reads 1 skipped subagent + top 5 newest user sessions out of 13');
+
+    // Order must be: #12 (newest), #10 (newer dup in brainB), #11, #9, #8
+    assert.deepEqual(
+      res1.sessions.map((s) => s.session_id),
+      [makeUuid(12), makeUuid(10), makeUuid(11), makeUuid(9), makeUuid(8)],
+    );
+
+    // GC-H05: Current session flagged & perf_zone computed on peak_context
+    assert.equal(res1.sessions[0].is_current, true);
+    assert.equal(res1.sessions[0].perf_zone, 'red'); // peak 320K >= 300K
+    assert.equal(res1.sessions[1].is_current, false);
+    assert.equal(res1.sessions[1].perf_zone, 'green'); // peak 80K
+    assert.equal(res1.sessions[2].perf_zone, 'yellow'); // #11 peak 180K >= 150K
+
+    // GC-H04: Second call with unchanged mtimeMs:size performs 0 additional disk parses
+    readIds.length = 0;
+    const res2 = await scanRecentSessions(sources, {
+      limit: 5,
+      currentSessionId: currentId,
+      config: TEST_CONFIG,
+      readReport: cachedReader,
+    });
+    assert.equal(readIds.length, 0, 'GC-H04: Unchanged files must be served from cache');
+    assert.deepEqual(res2.sessions, res1.sessions);
+
+    // GC-H02: Exact average & base_delta_pct calculation
+    const sum3 = summarizeSessionHistory(
+      [
+        { session_id: makeUuid(1), base_context: 20_000, peak_context: 90_000 },
+        { session_id: makeUuid(2), base_context: 30_000, peak_context: 180_000 },
+        { session_id: makeUuid(3), base_context: 20_000, peak_context: 120_000 },
+      ],
+      makeUuid(1),
+    );
+    assert.equal(sum3.summary.avg_base_context, 23_333);
+    assert.equal(sum3.summary.avg_peak_context, 130_000);
+    assert.equal(sum3.summary.prev_avg_base_context, 25_000);
+    assert.equal(sum3.summary.prev_count, 2);
+    closeTo(sum3.summary.base_delta_pct, -20.0, 0.05);
+
+    // GC-H03: Single session -> prev_avg_base_context & base_delta_pct are null (no NaN / div-by-0)
+    const sum1 = summarizeSessionHistory(
+      [{ session_id: makeUuid(1), base_context: 24_000, peak_context: 50_000 }],
+      makeUuid(1),
+    );
+    assert.equal(sum1.summary.prev_avg_base_context, null);
+    assert.equal(sum1.summary.base_delta_pct, null);
+    assert.equal(sum1.summary.avg_base_context, 24_000);
+
+    // FM-H03: 0-token session excluded from average denominator
+    const sumWithZero = summarizeSessionHistory(
+      [
+        { session_id: makeUuid(1), base_context: 20_000, peak_context: 100_000 },
+        { session_id: makeUuid(2), base_context: 0, peak_context: 0 },
+        { session_id: makeUuid(3), base_context: 40_000, peak_context: 200_000 },
+      ],
+      makeUuid(1),
+    );
+    assert.equal(sumWithZero.summary.count, 3);
+    assert.equal(sumWithZero.summary.metered_count, 2);
+    assert.equal(sumWithZero.summary.avg_base_context, 30_000);
+    assert.equal(sumWithZero.summary.avg_peak_context, 150_000);
+    assert.equal(sumWithZero.summary.prev_avg_base_context, 40_000);
+    closeTo(sumWithZero.summary.base_delta_pct, -50.0, 0.05);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('v2.1 Backend & UI Contract: /api/history endpoint, lazy-load accordion in Detail view, 5|10 switch, and XSS escaping', async () => {
+  const mainJs = readFileSync(new URL('../sidecars/pulse/main.mjs', import.meta.url), 'utf8');
+  assert.match(mainJs, /app\.api\(\s*['"]\/api\/history['"]/);
+  assert.match(mainJs, /scanRecentSessions/);
+  assert.match(mainJs, /MAX_CACHE_SIZE\s*=\s*30/);
+
+  const html = readFileSync(new URL('../sidecars/pulse/index.html', import.meta.url), 'utf8');
+  assert.match(html, /id="accHistory"/);
+  assert.match(html, /id="historyLimitBar"/);
+  assert.match(html, /id="historySummary"/);
+  assert.match(html, /id="historyList"/);
+  assert.match(html, /\/api\/history/);
+  assert.match(html, /data-history-limit="5"/);
+  assert.match(html, /data-history-limit="10"/);
+  assert.match(html, /accHistory\.addEventListener\(['"]toggle['"]/);
+
+  // Runtime test of renderHistory() with XSS title & comparison summary (FM-H05 + GC-H02 + GC-H03)
+  const extractFn = (name) => {
+    const startIdx = html.indexOf(`function ${name}(`);
+    assert.notEqual(startIdx, -1, `index.html must define ${name}()`);
+    const braceStart = html.indexOf('{', startIdx);
+    let depth = 0;
+    for (let i = braceStart; i < html.length; i++) {
+      if (html[i] === '{') depth += 1;
+      else if (html[i] === '}') {
+        depth -= 1;
+        if (depth === 0) return html.slice(startIdx, i + 1);
+      }
+    }
+    throw new Error(`Unbalanced braces for ${name}()`);
+  };
+
+  const escMatch = html.match(/const esc = [\s\S]*?\)\);/);
+  assert.ok(escMatch, 'index.html must define const esc');
+  const historySummaryEl = { innerHTML: '' };
+  const historyListEl = { innerHTML: '' };
+  const renderHistory = new Function(
+    'historySummary',
+    'historyList',
+    `${escMatch[0]}\n${extractFn('fmtTok')}\n${extractFn('renderHistory')}\nreturn renderHistory;`,
+  )(historySummaryEl, historyListEl);
+
+  renderHistory({
+    ok: true,
+    sessions: [
+      {
+        session_id: VALID_UUID,
+        title: '<img src=x onerror=alert(1)>',
+        is_current: true,
+        base_context: 20_000,
+        peak_context: 320_000,
+        cache_hit_pct: 88,
+        cache_miss_count: 1,
+        perf_zone: 'red',
+      },
+      {
+        session_id: '22222222-3333-4444-8555-666666666666',
+        title: 'Previous session',
+        is_current: false,
+        base_context: 25_000,
+        peak_context: 120_000,
+        cache_hit_pct: 92,
+        cache_miss_count: 0,
+        perf_zone: 'green',
+      },
+    ],
+    summary: {
+      count: 2,
+      metered_count: 2,
+      avg_base_context: 22_500,
+      avg_peak_context: 220_000,
+      prev_count: 1,
+      prev_avg_base_context: 25_000,
+      base_delta_pct: -20.0,
+    },
+  });
+
+  assert.match(historySummaryEl.innerHTML, /TB Nền Step 1:\s*22\.5K/);
+  assert.match(historySummaryEl.innerHTML, /TB Peak:\s*220\.0K/);
+  assert.match(historySummaryEl.innerHTML, /-20\.0%/);
+  assert.doesNotMatch(historyListEl.innerHTML, /<img\b/i, 'FM-H05: XSS title must be escaped');
+  assert.match(historyListEl.innerHTML, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.match(historyListEl.innerHTML, /history-row-current/);
+  assert.match(historyListEl.innerHTML, /Hiện tại/);
+
+  // Audit fix regression: monotonic historyReqSeq prevents dropped limit-switch requests, and unmetered current session with prev_count > 0 gets accurate wording
+  assert.match(html, /let historyReqSeq = 0;/);
+  assert.match(html, /if \(seq !== historyReqSeq\) return;/);
+  assert.doesNotMatch(html, /historyInFlight/);
+
+  renderHistory({
+    ok: true,
+    sessions: [
+      {
+        session_id: '22222222-3333-4444-8555-666666666666',
+        title: 'Previous session',
+        is_current: false,
+        base_context: 25_000,
+        peak_context: 120_000,
+        cache_hit_pct: 92,
+        cache_miss_count: 0,
+        perf_zone: 'green',
+      },
+    ],
+    summary: {
+      count: 1,
+      metered_count: 1,
+      avg_base_context: 25_000,
+      avg_peak_context: 120_000,
+      prev_count: 1,
+      prev_avg_base_context: 25_000,
+      base_delta_pct: null,
+    },
+  });
+  assert.match(historySummaryEl.innerHTML, /Phiên hiện tại chưa có dữ liệu để so sánh/);
+});
+
+test('GC-P01..P03, GC-P05 & FM-P02..P04 (v3.0 Slice 2A): Handoff presets, EN/VI bilingual UI, config defaultLang, and portable EN SKILL.md', async () => {
+  // GC-P03 & FM-P02: config.json defaultLang support in analyzer.mjs
+  const cfgPath = new URL('../sidecars/pulse/config.json', import.meta.url);
+  const loadedCfg = await loadConfig(cfgPath);
+  assert.equal(loadedCfg.defaultLang, 'en');
+
+  const enReport = analyzeTranscriptText(
+    makeJsonl([
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-10T06:00:00Z', content: 'Check lang' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', created_at: '2026-12-10T06:00:02Z', input_tokens: 20_000, cache_read_tokens: 0, output_tokens: 300 },
+    ]),
+    VALID_UUID,
+    { ...TEST_CONFIG, defaultLang: 'en' },
+  );
+  assert.equal(enReport.default_lang, 'en');
+
+  const badLangReport = analyzeTranscriptText(
+    makeJsonl([{ step_index: 0, type: 'USER_INPUT', created_at: '2026-12-10T06:00:00Z', content: 'Bad lang' }]),
+    VALID_UUID,
+    { ...TEST_CONFIG, defaultLang: 'fr' },
+  );
+  assert.equal(badLangReport.default_lang, 'vi');
+
+  // GC-P01 & FM-P02/P03: Pure helpers in index.html for normalizeLang, normalizeHandoffConfig, buildHandoffPrompt
+  const html = readFileSync(new URL('../sidecars/pulse/index.html', import.meta.url), 'utf8');
+  const extractFn = (name) => {
+    const startIdx = html.indexOf(`function ${name}(`);
+    assert.notEqual(startIdx, -1, `index.html must define ${name}()`);
+    const braceStart = html.indexOf('{', startIdx);
+    let depth = 0;
+    for (let i = braceStart; i < html.length; i++) {
+      if (html[i] === '{') depth += 1;
+      else if (html[i] === '}') {
+        depth -= 1;
+        if (depth === 0) return html.slice(startIdx, i + 1);
+      }
+    }
+    throw new Error(`Unbalanced braces for ${name}()`);
+  };
+
+  const normalizeLang = new Function(`return (${extractFn('normalizeLang')})`)();
+  assert.equal(normalizeLang('en', 'vi'), 'en');
+  assert.equal(normalizeLang('vi', 'en'), 'vi');
+  assert.equal(normalizeLang('fr', 'en'), 'en');
+  assert.equal(normalizeLang(null, 'vi'), 'vi');
+
+  const normalizeHandoffConfig = new Function(`return (${extractFn('normalizeHandoffConfig')})`)();
+  assert.deepEqual(normalizeHandoffConfig(null), { preset: 'universal', custom: '' });
+  assert.deepEqual(normalizeHandoffConfig({ preset: 'invalid', custom: 'x' }), { preset: 'universal', custom: 'x' });
+  assert.deepEqual(normalizeHandoffConfig({ preset: 'file', custom: '' }), { preset: 'file', custom: '' });
+  assert.deepEqual(normalizeHandoffConfig({ preset: 'custom', custom: '  My prompt  ' }), { preset: 'custom', custom: '  My prompt  ' });
+
+  const buildHandoffPrompt = new Function(
+    'cfg',
+    'lang',
+    `${extractFn('normalizeLang')}\n${extractFn('normalizeHandoffConfig')}\n${extractFn('buildHandoffPrompt')}\nreturn buildHandoffPrompt(cfg, lang);`,
+  );
+
+  // Universal preset (EN & VI): self-contained without requiring external handoff files
+  const uniEn = buildHandoffPrompt({ preset: 'universal', custom: '' }, 'en');
+  assert.match(uniEn, /without creating any file/i);
+  assert.match(uniEn, /starter prompt/i);
+
+  const uniVi = buildHandoffPrompt({ preset: 'universal', custom: '' }, 'vi');
+  assert.match(uniVi, /không cần tạo file/i);
+  assert.match(uniVi, /prompt mồi/i);
+
+  // File Handoff preset (EN & VI): keeps non-overwrite safety + starter prompt
+  const fileEn = buildHandoffPrompt({ preset: 'file', custom: '' }, 'en');
+  assert.match(fileEn, /HANDOFF/i);
+  assert.match(fileEn, /without deleting|do not delete/i);
+  const fileVi = buildHandoffPrompt({ preset: 'file', custom: '' }, 'vi');
+  assert.match(fileVi, /HANDOFF/i);
+  assert.match(fileVi, /không xóa/i);
+
+  // Custom preset + FM-P03 empty whitespace fallback to Universal
+  assert.equal(buildHandoffPrompt({ preset: 'custom', custom: '  Save to docs/NOTES.md  ' }, 'en'), 'Save to docs/NOTES.md');
+  assert.equal(buildHandoffPrompt({ preset: 'custom', custom: '   \n\t  ' }, 'en'), uniEn);
+
+  // GC-P02 & FM-P04: UI contains langBar, handoffPresetBar, inpHandoffCustom, btnResetHandoff, and EN/VI dictionary
+  assert.match(html, /id="langBar"/);
+  assert.match(html, /data-lang="en"/);
+  assert.match(html, /data-lang="vi"/);
+  assert.match(html, /id="handoffPresetBar"/);
+  assert.match(html, /data-handoff-preset="universal"/);
+  assert.match(html, /data-handoff-preset="file"/);
+  assert.match(html, /data-handoff-preset="custom"/);
+  assert.match(html, /id="inpHandoffCustom"/);
+  assert.match(html, /id="btnResetHandoff"/);
+  assert.match(html, /STORAGE_LANG_KEY\s*=\s*['"]sessionPulse\.lang\.v1['"]/);
+  assert.match(html, /Copy handoff prompt to save session state/, 'P1: index.html must use generic handoff tooltip');
+  assert.match(html, /Updated at \$\{timeLabel\}/, 'P2: Refresh button must support EN state and reset');
+  assert.match(html, /Idle: \$\{idleDurEn\}/, 'P2: Idle indicator must translate to EN');
+  assert.match(html, /Theme Mode & Accent Colors/, 'P2: Appearance settings must translate to EN');
+
+  // GC-P05: SKILL.md is portable English, adapts to user chat language, guards IDE/VS Code pill, zero internal strings
+  const skillMd = readFileSync(new URL('../skills/session-health/SKILL.md', import.meta.url), 'utf8');
+  assert.match(skillMd, /^---\r?\nname:\s*session-health\r?\ndescription:\s*Check\b/i);
+  assert.match(skillMd, /same language|user's language/i);
+  assert.doesNotMatch(skillMd, /https?:\/\//i);
+});
