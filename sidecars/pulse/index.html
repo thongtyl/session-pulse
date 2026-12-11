@@ -508,6 +508,33 @@
       border-color: transparent;
       font-weight: 600;
     }
+    .tag.tag-skill-latest {
+      color: var(--ok);
+      background: var(--ok-bg);
+      border-color: transparent;
+      font-weight: 600;
+    }
+    .skills-summary {
+      font-size: 12.5px;
+      color: var(--dim);
+      padding: 6px 10px;
+      border-radius: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      margin-bottom: 8px;
+      line-height: 1.45;
+      overflow-wrap: anywhere;
+    }
+    .skill-name {
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    .skill-badges {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
     details.accordion {
       border: 1px solid var(--border);
       border-radius: 10px;
@@ -584,6 +611,7 @@
     }
     .tabs {
       display: flex;
+      flex-wrap: wrap;
       gap: 6px;
       margin-bottom: 8px;
       border-bottom: 1px solid var(--border);
@@ -596,6 +624,7 @@
       border: 1px solid transparent;
       background: transparent;
       color: var(--dim);
+      white-space: nowrap;
     }
     .tab-btn.active {
       background: var(--accent-soft);
@@ -623,6 +652,7 @@
     }
     .item-head {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 6px;
@@ -1210,6 +1240,7 @@
           <button type="button" class="tab-btn active" data-tab="steps">Steps</button>
           <button type="button" class="tab-btn" data-tab="turns">Turns</button>
           <button type="button" class="tab-btn" data-tab="tools">Tools</button>
+          <button type="button" class="tab-btn" id="tabSkillsBtn" data-tab="skills">Skills</button>
         </div>
         <div id="tabPanel" class="list-wrap"></div>
       </div>
@@ -1368,6 +1399,7 @@
       const chartSvgHost = document.getElementById('chartSvgHost');
       const chartTip = document.getElementById('chartTip');
       const tabsBar = document.getElementById('tabsBar');
+      const tabSkillsBtn = document.getElementById('tabSkillsBtn');
       const tabPanel = document.getElementById('tabPanel');
       const settingsMeta = document.getElementById('settingsMeta');
       const inpPerfWarn = document.getElementById('inpPerfWarn');
@@ -2650,6 +2682,12 @@
         for (const btn of btns) {
           btn.classList.toggle('active', btn.dataset.tab === activeTab);
         }
+        const skillsArr = Array.isArray(data.skills)
+          ? data.skills.filter((s) => s && typeof s === 'object')
+          : [];
+        if (tabSkillsBtn) {
+          tabSkillsBtn.textContent = skillsArr.length > 0 ? `Skills (${skillsArr.length})` : 'Skills';
+        }
 
         const isEn = typeof uiLang === 'string' && uiLang === 'en';
         const missCauseEn = (s) => {
@@ -2720,6 +2758,75 @@
               <div class="preview-txt">${esc(tr.text || '—')}</div>
             </div>
           `).join('');
+          tabPanel.scrollTop = prevScroll;
+          return;
+        }
+
+        if (activeTab === 'skills') {
+          if (skillsArr.length === 0) {
+            tabPanel.innerHTML = `<div class="preview-txt">${isEn ? 'No custom skills loaded in this session yet.' : 'Chưa có custom skill nào được nạp trong phiên này.'}</div>`;
+            tabPanel.scrollTop = prevScroll;
+            return;
+          }
+          const latestTurn = Number(data.user_turn_count) || 0;
+          const latestLoaded = skillsArr.filter((s) => Boolean(s.in_latest_turn));
+          const nameFreq = new Map();
+          for (const s of latestLoaded) {
+            const k = String(s.name || '').toLowerCase();
+            nameFreq.set(k, (nameFreq.get(k) || 0) + 1);
+          }
+          const latestNames = latestLoaded
+            .map((s) => {
+              const k = String(s.name || '').toLowerCase();
+              const srcLbl = s.source === 'global' ? 'Global' : 'Workspace';
+              return (nameFreq.get(k) || 0) > 1 ? `${s.name} (${srcLbl})` : s.name;
+            })
+            .join(', ');
+          let summaryTxt;
+          if (latestLoaded.length > 0) {
+            summaryTxt = isEn
+              ? `Latest turn (${latestTurn > 0 ? `#${latestTurn}` : '—'}): ${latestNames}`
+              : `Lượt mới nhất (${latestTurn > 0 ? `#${latestTurn}` : '—'}): ${latestNames}`;
+          } else if (latestTurn === 0) {
+            summaryTxt = isEn
+              ? 'Custom skills loaded before Turn #1.'
+              : 'Các custom skill được nạp trước lượt hỏi #1.';
+          } else {
+            summaryTxt = isEn
+              ? `Latest turn (#${latestTurn}) loaded no new skills — earlier session skills shown below.`
+              : `Lượt mới nhất (#${latestTurn}) không nạp thêm skill mới — bên dưới là các skill đã nạp từ lượt trước.`;
+          }
+          const summaryHtml = `<div class="skills-summary">${esc(summaryTxt)}</div>`;
+          const cardsHtml = skillsArr.map((sk) => {
+            const srcLabel = sk.source === 'global' ? 'Global' : 'Workspace';
+            const latestBadge = sk.in_latest_turn
+              ? `<span class="tag tag-skill-latest">${isEn ? 'This turn' : 'Lượt này'}</span>`
+              : '';
+            const turnsList = Array.isArray(sk.turns) && sk.turns.length > 0
+              ? `${isEn ? (sk.turns.length > 1 ? 'Turns' : 'Turn') : 'Lượt'} ${sk.turns.map((t) => `#${t}`).join(', ')}`
+              : (isEn ? 'Pre-turn' : 'Trước lượt #1');
+            const stepText = `${isEn ? 'Step' : 'Bước'} #${sk.last_step_index ?? 0}`;
+            const countText = `×${Number(sk.count) || 1}`;
+            const timeHtml = Number(sk.last_timestamp) > 0 ? `<span>${esc(fmtTime(sk.last_timestamp))}</span>` : '';
+            return `
+              <div class="item-card">
+                <div class="item-head">
+                  <span class="mono skill-name">${esc(sk.name)}</span>
+                  <div class="skill-badges">
+                    ${latestBadge}
+                    <span class="tag">${esc(srcLabel)}</span>
+                  </div>
+                </div>
+                <div class="item-meta">
+                  <span>${esc(turnsList)}</span>
+                  <span>${esc(stepText)}</span>
+                  <span class="mono">${esc(countText)}</span>
+                  ${timeHtml}
+                </div>
+              </div>
+            `;
+          }).join('');
+          tabPanel.innerHTML = summaryHtml + cardsHtml;
           tabPanel.scrollTop = prevScroll;
           return;
         }

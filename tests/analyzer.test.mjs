@@ -9,6 +9,7 @@ import {
   analyzeTranscriptFile,
   analyzeTranscriptText,
   clampHistoryLimit,
+  detectCustomSkillCall,
   fetchConversationTitle,
   isValidConversationId,
   loadConfig,
@@ -2639,4 +2640,511 @@ test('GC-S04 & GC-S05 & FM-S04: main.mjs routes and index.html frontend persiste
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(elements.get('prefsToast').hidden, false);
   assert.match(elements.get('prefsToast').textContent, /16384/);
+});
+
+test('Skills Tab G1 & G2: detects custom workspace/global skills and excludes built-in & plugin skills (including nested)', () => {
+  // G1: Workspace custom skill with escaped quotes and Windows backslashes
+  assert.deepEqual(
+    detectCustomSkillCall({
+      name: 'read_file',
+      args: { Path: '"C:\\\\workspace\\\\my-app\\\\.agents\\\\skills\\\\verification-before-completion\\\\SKILL.md"' },
+    }),
+    { name: 'verification-before-completion', source: 'workspace' },
+  );
+
+  // Alternate workspace roots (.agent, _agents, _agent, .claude) + view_file + lowercase path/skill.md + JSON string args
+  assert.deepEqual(
+    detectCustomSkillCall({
+      name: 'view_file',
+      args: JSON.stringify({ path: '/repo/.agent/skills/ba-vibe-builder/skill.md' }),
+    }),
+    { name: 'ba-vibe-builder', source: 'workspace' },
+  );
+  assert.deepEqual(
+    detectCustomSkillCall({
+      name: 'read_file',
+      args: { AbsolutePath: 'D:/work/_agents/skills/dept-finance/SKILL.md' },
+    }),
+    { name: 'dept-finance', source: 'workspace' },
+  );
+  // Empty Path string must not shadow fallback AbsolutePath
+  assert.deepEqual(
+    detectCustomSkillCall({
+      name: 'read_file',
+      args: { Path: '', AbsolutePath: '/repo/_agent/skills/custom-a/SKILL.md' },
+    }),
+    { name: 'custom-a', source: 'workspace' },
+  );
+  assert.deepEqual(
+    detectCustomSkillCall({
+      name: 'read_file',
+      args: { Path: '/repo/.claude/skills/custom-b/SKILL.md' },
+    }),
+    { name: 'custom-b', source: 'workspace' },
+  );
+
+  // G2 (global custom skills included)
+  assert.deepEqual(
+    detectCustomSkillCall({
+      name: 'read_file',
+      args: { Path: '/home/dev/.gemini/config/skills/my-global-skill/SKILL.md' },
+    }),
+    { name: 'my-global-skill', source: 'global' },
+  );
+  assert.deepEqual(
+    detectCustomSkillCall({
+      name: 'read_file',
+      args: { Path: 'C:\\Users\\dev\\.gemini\\antigravity\\skills\\global-helper\\SKILL.md' },
+    }),
+    { name: 'global-helper', source: 'global' },
+  );
+  assert.deepEqual(
+    detectCustomSkillCall({
+      name: 'read_file',
+      args: { Path: '/home/dev/.gemini/skills/personal-rule/SKILL.md' },
+    }),
+    { name: 'personal-rule', source: 'global' },
+  );
+
+  // G2 (Antigravity built-in and plugin skills — including nested .agents/.claude/.gemini trees — must be EXCLUDED)
+  for (const excludedPath of [
+    'C:\\Users\\dev\\.gemini\\antigravity\\builtin\\skills\\agy-customizations\\SKILL.md',
+    '/home/dev/.gemini/antigravity/builtin/core/.agents/skills/internal/SKILL.md',
+    '/home/dev/.gemini/config/plugins/session-pulse/skills/session-health/SKILL.md',
+    '/home/dev/.gemini/config/plugins/my-plugin/.agents/skills/foo/SKILL.md',
+    'C:\\Users\\dev\\.gemini\\antigravity\\plugins\\vendor\\.claude\\skills\\bar\\SKILL.md',
+    '/home/dev/.gemini/config/plugins/my-plugin/.gemini/skills/baz/SKILL.md',
+    '/home/dev/.gemini/antigravity/plugins/vendor/skills/third-party/SKILL.md',
+  ]) {
+    assert.equal(
+      detectCustomSkillCall({ name: 'read_file', args: { Path: excludedPath } }),
+      null,
+      `Expected system/plugin path to be excluded: ${excludedPath}`,
+    );
+  }
+});
+
+test('Skills Tab G3: merges repeated/case-insensitive reads, keeps workspace/global distinct, checks timestamps & sorting', () => {
+  const jsonl = makeJsonl([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-11T06:00:00Z', content: 'Turn 1' },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-xhigh',
+      created_at: '2026-12-11T06:00:02Z',
+      input_tokens: 15_000,
+      cache_read_tokens: 0,
+      output_tokens: 400,
+      tool_calls: [
+        { name: 'read_file', args: { Path: '"D:\\\\proj\\\\.agents\\\\skills\\\\verification-before-completion\\\\SKILL.md"' } },
+      ],
+    },
+    { step_index: 2, type: 'USER_INPUT', created_at: '2026-12-11T06:01:00Z', content: 'Turn 2' },
+    {
+      step_index: 3,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-xhigh',
+      created_at: '2026-12-11T06:01:03Z',
+      input_tokens: 4_000,
+      cache_read_tokens: 15_000,
+      output_tokens: 500,
+      tool_calls: [
+        { name: 'read_file', args: { Path: '"D:\\\\proj\\\\.agents\\\\skills\\\\ba-vibe-builder\\\\SKILL.md"', StartLine: '1', EndLine: '80' } },
+      ],
+    },
+    { step_index: 4, type: 'USER_INPUT', created_at: '2026-12-11T06:02:00Z', content: 'Turn 3' },
+    {
+      step_index: 5,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-xhigh',
+      created_at: '2026-12-11T06:02:04Z',
+      input_tokens: 3_000,
+      cache_read_tokens: 19_000,
+      output_tokens: 500,
+      tool_calls: [
+        // Case-variant read of same workspace skill -> merges into 1 entry
+        { name: 'read_file', args: { Path: '"D:\\\\proj\\\\.agents\\\\skills\\\\BA-Vibe-Builder\\\\SKILL.md"', StartLine: '78', EndLine: '98' } },
+        // Same name in workspace + global -> stays 2 distinct entries, deduplicated in latest_turn_skills
+        { name: 'read_file', args: { Path: '/repo/.agents/skills/shared-skill/SKILL.md' } },
+        { name: 'read_file', args: { Path: '/home/dev/.gemini/config/skills/shared-skill/SKILL.md' } },
+        // Built-in skill read in same turn must be ignored
+        { name: 'read_file', args: { Path: '/home/dev/.gemini/antigravity/builtin/skills/agy-customizations/SKILL.md' } },
+      ],
+    },
+  ]);
+
+  const report = analyzeTranscriptText(jsonl, VALID_UUID, TEST_CONFIG);
+  assert.equal(report.skills_count, 4);
+  assert.equal(report.skills.length, 4);
+  assert.deepEqual(report.latest_turn_skills, ['ba-vibe-builder', 'shared-skill']);
+
+  // Most recent step (#5) first, tie-broken alphabetically then by source
+  assert.equal(report.skills[0].name, 'ba-vibe-builder');
+  assert.equal(report.skills[0].source, 'workspace');
+  assert.equal(report.skills[0].count, 2);
+  assert.equal(report.skills[0].first_turn, 2);
+  assert.equal(report.skills[0].last_turn, 3);
+  assert.deepEqual(report.skills[0].turns, [2, 3]);
+  assert.equal(report.skills[0].first_step_index, 3);
+  assert.equal(report.skills[0].last_step_index, 5);
+  assert.equal(report.skills[0].first_timestamp, Math.floor(Date.parse('2026-12-11T06:01:03Z') / 1000));
+  assert.equal(report.skills[0].last_timestamp, Math.floor(Date.parse('2026-12-11T06:02:04Z') / 1000));
+  assert.equal(report.skills[0].in_latest_turn, true);
+
+  assert.equal(report.skills[1].name, 'shared-skill');
+  assert.equal(report.skills[1].source, 'global');
+  assert.equal(report.skills[1].in_latest_turn, true);
+
+  assert.equal(report.skills[2].name, 'shared-skill');
+  assert.equal(report.skills[2].source, 'workspace');
+  assert.equal(report.skills[2].in_latest_turn, true);
+
+  assert.equal(report.skills[3].name, 'verification-before-completion');
+  assert.equal(report.skills[3].source, 'workspace');
+  assert.equal(report.skills[3].count, 1);
+  assert.deepEqual(report.skills[3].turns, [1]);
+  assert.equal(report.skills[3].in_latest_turn, false);
+});
+
+test('Skills Tab G4 & G5: excludes project SKILL.md, non-read tools, USER_INPUT/ERROR/CANCELED steps, and handles valid pre-turn skills', () => {
+  const jsonl = makeJsonl([
+    // Valid pre-turn skill (turn_index = 0) + excluded calls in same step
+    {
+      step_index: 0,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      model: 'gemini-4-neon-xhigh',
+      tool_calls: [
+        { name: 'read_file', args: { Path: '/repo/.agents/skills/pre-turn-skill/SKILL.md' } },
+        // Project repo data SKILL.md -> MUST ignore
+        { name: 'read_file', args: { Path: '"D:\\\\proj\\\\my-bot\\\\data\\\\skills\\\\ba\\\\ba-coach-master\\\\SKILL.md"' } },
+        // Non-read tools -> MUST ignore
+        { name: 'edit_file', args: { Path: '"D:\\\\proj\\\\.agents\\\\skills\\\\ba-vibe-builder\\\\SKILL.md"' } },
+        { name: 'write_file', args: { Path: '"D:\\\\proj\\\\.agents\\\\skills\\\\new-skill\\\\SKILL.md"' } },
+        { name: 'run_command', args: { CommandLine: 'cat .agents/skills/ba-vibe-builder/SKILL.md' } },
+        // Reading a reference file inside a skill folder -> MUST ignore
+        { name: 'read_file', args: { Path: '"D:\\\\proj\\\\.agents\\\\skills\\\\code-review-and-quality\\\\references\\\\shared\\\\security-checklist.md"' } },
+        // Malformed JSON args & missing Path & path traversal name -> MUST ignore safely
+        { name: 'read_file', args: '{broken-json' },
+        { name: 'read_file', args: {} },
+        { name: 'read_file', args: { Path: '/repo/.agents/skills/../SKILL.md' } },
+      ],
+    },
+    // USER_INPUT with tool_calls must NOT register a skill
+    {
+      step_index: 1,
+      type: 'USER_INPUT',
+      created_at: '2026-12-11T06:00:00Z',
+      content: 'Normal chat',
+      tool_calls: [{ name: 'read_file', args: { Path: '/repo/.agents/skills/user-input-ignored/SKILL.md' } }],
+    },
+    // Failed / canceled / error-bearing steps must NOT register skills
+    {
+      step_index: 2,
+      type: 'PLANNER_RESPONSE',
+      status: 'ERROR',
+      model: 'gemini-4-neon-xhigh',
+      created_at: '2026-12-11T06:00:02Z',
+      tool_calls: [{ name: 'read_file', args: { Path: '/repo/.agents/skills/failed-read/SKILL.md' } }],
+    },
+    {
+      step_index: 3,
+      type: 'PLANNER_RESPONSE',
+      status: 'CANCELED',
+      model: 'gemini-4-neon-xhigh',
+      created_at: '2026-12-11T06:00:03Z',
+      tool_calls: [{ name: 'read_file', args: { Path: '/repo/.agents/skills/canceled-read/SKILL.md' } }],
+    },
+    {
+      step_index: 4,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      error: 'ENOENT: file not found',
+      model: 'gemini-4-neon-xhigh',
+      created_at: '2026-12-11T06:00:04Z',
+      tool_calls: [{ name: 'read_file', args: { Path: '/repo/.agents/skills/errtext-read/SKILL.md' } }],
+    },
+  ]);
+
+  const report = analyzeTranscriptText(jsonl, VALID_UUID, TEST_CONFIG);
+  assert.equal(report.skills_count, 1);
+  assert.equal(report.skills[0].name, 'pre-turn-skill');
+  assert.deepEqual(report.skills[0].turns, []);
+  assert.equal(report.skills[0].first_turn, 0);
+  assert.equal(report.skills[0].last_turn, 0);
+  assert.equal(report.skills[0].in_latest_turn, false);
+  assert.deepEqual(report.latest_turn_skills, []);
+});
+
+test('Skills Tab CLI & UI: buildHealthSummary and index.html handle latest-turn disambiguation, no-new-skill summary, XSS, i18n, and session switch', async () => {
+  const { buildHealthSummary } = await import('../skills/session-health/scripts/check_health.mjs');
+
+  const jsonl = makeJsonl([
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-11T06:00:00Z', content: 'Build feature' },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-xhigh',
+      created_at: '2026-12-11T06:00:02Z',
+      input_tokens: 12_000,
+      cache_read_tokens: 0,
+      output_tokens: 300,
+      tool_calls: [
+        { name: 'read_file', args: { Path: '/repo/.agents/skills/ba-vibe-builder/SKILL.md' } },
+      ],
+    },
+  ]);
+  const report = analyzeTranscriptText(jsonl, VALID_UUID, TEST_CONFIG);
+  const summary = buildHealthSummary(report);
+  assert.equal(summary.skills_count, 1);
+  assert.equal(summary.skills.length, 1);
+  assert.equal(summary.skills[0].name, 'ba-vibe-builder');
+  assert.deepEqual(summary.latest_turn_skills, ['ba-vibe-builder']);
+
+  // UI contract verification via index.html markup + vm sandbox rendering
+  const html = readFileSync(new URL('../sidecars/pulse/index.html', import.meta.url), 'utf8');
+  assert.match(html, /data-tab="skills"/, 'index.html must include a Skills tab button');
+  assert.match(html, /activeTab === ['"]skills['"]/, 'renderTabs must handle activeTab === "skills"');
+  assert.match(html, /\.tabs\s*\{[^}]*flex-wrap:\s*wrap;/, '.tabs must wrap cleanly on narrow panels');
+  assert.match(html, /\.tab-btn\s*\{[^}]*white-space:\s*nowrap;/, '.tab-btn must not split across lines');
+
+  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch, 'index.html must contain inline script');
+  const scriptBody = scriptMatch[1];
+
+  function makeEl(id, extra = {}) {
+    const classes = new Set();
+    const listeners = new Map();
+    return {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      hidden: false,
+      disabled: false,
+      open: false,
+      scrollTop: 0,
+      style: { setProperty() {}, removeProperty() {} },
+      dataset: {},
+      classList: {
+        add: (...c) => c.forEach((x) => classes.add(x)),
+        remove: (...c) => c.forEach((x) => classes.delete(x)),
+        toggle: (c, force) => (force === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (force ? classes.add(c) : classes.delete(c))),
+        contains: (c) => classes.has(c),
+      },
+      setAttribute() {},
+      getAttribute() { return ''; },
+      addEventListener(ev, fn) { listeners.set(ev, fn); },
+      dispatch(ev, target) {
+        const fn = listeners.get(ev);
+        if (fn) fn({ target: target || this, preventDefault() {} });
+      },
+      closest() { return null; },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      ...extra,
+    };
+  }
+
+  const btnSteps = makeEl('btnSteps', { dataset: { tab: 'steps' } });
+  const btnTurns = makeEl('btnTurns', { dataset: { tab: 'turns' } });
+  const btnTools = makeEl('btnTools', { dataset: { tab: 'tools' } });
+  const btnSkills = makeEl('tabSkillsBtn', { dataset: { tab: 'skills' } });
+  [btnSteps, btnTurns, btnTools, btnSkills].forEach((b) => { b.closest = () => b; });
+
+  const btnLangVi = makeEl('btnLangVi', { dataset: { lang: 'vi' } });
+  const btnLangEn = makeEl('btnLangEn', { dataset: { lang: 'en' } });
+  [btnLangVi, btnLangEn].forEach((b) => { b.closest = () => b; });
+
+  const elements = new Map();
+  elements.set('tabSkillsBtn', btnSkills);
+  elements.set('tabsBar', makeEl('tabsBar', { querySelectorAll: () => [btnSteps, btnTurns, btnTools, btnSkills] }));
+  elements.set('langBar', makeEl('langBar', { querySelectorAll: () => [btnLangVi, btnLangEn] }));
+
+  const getOrCreateEl = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  };
+
+  const doc = {
+    documentElement: { lang: 'vi', dataset: {}, style: { setProperty() {}, removeProperty() {} }, classList: { add() {}, remove() {}, toggle() {} } },
+    body: { classList: { add() {}, remove() {}, toggle() {} } },
+    getElementById: getOrCreateEl,
+    querySelector: () => makeEl('q'),
+    querySelectorAll: () => [],
+  };
+
+  const basePayload = {
+    ok: true,
+    session_id: VALID_UUID,
+    title: 'Skills Tab Test',
+    title_source: 'transcript',
+    last_model: 'gemini-4-neon-xhigh',
+    primary_model: 'gemini-4-neon-xhigh',
+    context_window: 1_000_000,
+    perf_warn: 150_000,
+    perf_crit: 300_000,
+    config_perf_warn: 150_000,
+    config_perf_crit: 300_000,
+    default_lang: 'vi',
+    last_step_timestamp: 1765432920,
+    user_turn_count: 3,
+    token_step_count: 2,
+    tool_call_count: 3,
+    error_count: 0,
+    cache_miss_count: 0,
+    tokens_reloaded_by_miss: 0,
+    model_switch_count: 0,
+    cache_miss_events: [],
+    totals: {
+      base_context: 10_000, session_growth: 5_000, current_context: 15_000, peak_context: 15_000,
+      tokens_saved_by_cache: 10_000, cache_hit_pct: 66.7, input_tokens: 15_000,
+      uncached_input_tokens: 5_000, cached_tokens: 10_000, output_tokens: 300,
+    },
+    optimum: { state: 'wait', score: 100, label: 'Mới bắt đầu', perf_zone: 'green', perf_advice: 'OK', reason: 'OK' },
+    token_trend: { trend_label: 'Ổn định', mean_tokens: 15_000 },
+    steps: [],
+    turns: [],
+    tools: [{ name: 'read_file', count: 3 }],
+    skills_count: 3,
+    latest_turn_skills: ['shared', '<img src=x onerror=alert(1)>'],
+    skills: [
+      {
+        name: 'shared',
+        source: 'workspace',
+        count: 2,
+        first_turn: 2,
+        last_turn: 3,
+        turns: [2, 3],
+        first_step_index: 3,
+        last_step_index: 5,
+        first_timestamp: 1765432860,
+        last_timestamp: 1765432920,
+        in_latest_turn: true,
+      },
+      {
+        name: 'shared',
+        source: 'global',
+        count: 1,
+        first_turn: 3,
+        last_turn: 3,
+        turns: [3],
+        first_step_index: 5,
+        last_step_index: 5,
+        first_timestamp: 1765432920,
+        last_timestamp: 1765432920,
+        in_latest_turn: true,
+      },
+      {
+        name: '<img src=x onerror=alert(1)>',
+        source: 'global',
+        count: 1,
+        first_turn: 3,
+        last_turn: 3,
+        turns: [3],
+        first_step_index: 5,
+        last_step_index: 5,
+        first_timestamp: 1765432920,
+        last_timestamp: 1765432920,
+        in_latest_turn: true,
+      },
+    ],
+  };
+
+  let sessionPayload = basePayload;
+  const storageMap = new Map();
+  const activeTimers = [];
+  const sandbox = {
+    window: {
+      sidecar: {
+        conversationId: VALID_UUID,
+        async fetch(url) {
+          if (url.startsWith('/api/session')) {
+            return { ok: true, status: 200, async json() { return sessionPayload; } };
+          }
+          return { ok: true, status: 200, async json() { return { ok: true }; } };
+        },
+      },
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+    },
+    document: doc,
+    location: { search: '' },
+    localStorage: {
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => storageMap.set(k, String(v)),
+      removeItem: (k) => storageMap.delete(k),
+    },
+    navigator: { clipboard: { async writeText() {} } },
+    getComputedStyle: () => ({ getPropertyValue: () => '', backgroundColor: '' }),
+    setInterval: () => 1,
+    setTimeout: (fn, ms) => {
+      const id = setTimeout(fn, Math.min(Number(ms) || 0, 5));
+      activeTimers.push(id);
+      return id;
+    },
+    clearTimeout: (id) => clearTimeout(id),
+    URLSearchParams, Date, Math, Number, String, Boolean, Array, Set, Map, Object, JSON,
+  };
+  sandbox.globalThis = sandbox;
+
+  try {
+    vm.runInNewContext(scriptBody, sandbox);
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Tab button badge shows count
+    assert.equal(btnSkills.textContent, 'Skills (3)');
+
+    // Click Skills tab -> disambiguates colliding names, escapes XSS in both summary and card
+    elements.get('tabsBar').dispatch('click', btnSkills);
+    const viHtml = elements.get('tabPanel').innerHTML;
+    assert.match(viHtml, /Lượt mới nhất \(#3\): shared \(Workspace\), shared \(Global\), &lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.match(viHtml, /Lượt này/);
+    assert.match(viHtml, /×2/);
+    assert.doesNotMatch(viHtml, /<img src=x/, 'Skill name must be HTML-escaped in summary and cards');
+
+    // No-new-skill-in-latest-turn branch (VI & EN) + pre-turn label
+    sessionPayload = {
+      ...basePayload,
+      user_turn_count: 4,
+      skills_count: 1,
+      latest_turn_skills: [],
+      skills: [
+        {
+          name: 'early-skill',
+          source: 'workspace',
+          count: 1,
+          first_turn: 0,
+          last_turn: 0,
+          turns: [],
+          first_step_index: 0,
+          last_step_index: 0,
+          first_timestamp: 0,
+          last_timestamp: 0,
+          in_latest_turn: false,
+        },
+      ],
+    };
+    getOrCreateEl('btnRefresh').dispatch('click');
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(btnSkills.textContent, 'Skills (1)');
+    assert.match(elements.get('tabPanel').innerHTML, /Lượt mới nhất \(#4\) không nạp thêm skill mới/);
+    assert.match(elements.get('tabPanel').innerHTML, /Trước lượt #1/);
+
+    elements.get('langBar').dispatch('click', btnLangEn);
+    assert.match(elements.get('tabPanel').innerHTML, /Latest turn \(#4\) loaded no new skills/);
+    assert.match(elements.get('tabPanel').innerHTML, /Pre-turn/);
+
+    // Switching to a new session resets scrollTop and updates tabSkillsBtn to bare 'Skills'
+    elements.get('tabPanel').scrollTop = 120;
+    const SECOND_UUID = '22222222-3333-4444-8555-666666666666';
+    sandbox.window.sidecar.conversationId = SECOND_UUID;
+    sessionPayload = { ...basePayload, session_id: SECOND_UUID, skills_count: 0, skills: [], latest_turn_skills: [] };
+    getOrCreateEl('btnRefresh').dispatch('click');
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(btnSkills.textContent, 'Skills');
+    assert.equal(elements.get('tabPanel').scrollTop, 0);
+    assert.match(elements.get('tabPanel').innerHTML, /No custom skills loaded in this session yet/);
+  } finally {
+    activeTimers.forEach((id) => clearTimeout(id));
+  }
 });

@@ -238,6 +238,52 @@ function extractUserRequest(content) {
   return collapseWs(cleaned.replace(/^@\[Quote\]\s*/i, '')) || cleaned;
 }
 
+const CUSTOM_SKILL_READ_TOOLS = new Set(['read_file', 'view_file']);
+const EXCLUDED_ANTIGRAVITY_SYSTEM_ROOT_RE = /(?:^|\/)\.gemini\/(?:(?:config|antigravity)\/)?(?:builtin|plugins)\//i;
+const GLOBAL_CUSTOM_SKILL_RE = /(?:^|\/)\.gemini\/(?:(?:config|antigravity)\/)?skills\/([^/]+)\/skill\.md$/i;
+const WORKSPACE_CUSTOM_SKILL_RE = /(?:^|\/)(?:\.agents|\.agent|_agents|_agent|\.claude)\/skills\/([^/]+)\/skill\.md$/i;
+
+export function detectCustomSkillCall(tc) {
+  if (!tc || typeof tc !== 'object') return null;
+  const rawName = tc.name || tc.tool_name || tc.function?.name;
+  const toolName = String(rawName || '').trim().toLowerCase();
+  if (!CUSTOM_SKILL_READ_TOOLS.has(toolName)) return null;
+
+  let args = tc.args ?? tc.arguments ?? tc.function?.arguments;
+  if (typeof args === 'string') {
+    try {
+      args = JSON.parse(args);
+    } catch {
+      return null;
+    }
+  }
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return null;
+
+  const pathCandidates = [args.Path, args.path, args.AbsolutePath, args.file_path, args.TargetFile];
+  const rawPath = pathCandidates.find((p) => typeof p === 'string' && p.trim().length > 0);
+  if (!rawPath) return null;
+
+  const normalized = unquoteArg(rawPath).trim().replace(/\\/g, '/').replace(/\/+/g, '/');
+  if (!normalized || !/\/skill\.md$/i.test(normalized)) return null;
+
+  if (EXCLUDED_ANTIGRAVITY_SYSTEM_ROOT_RE.test(normalized)) {
+    return null;
+  }
+
+  let match = GLOBAL_CUSTOM_SKILL_RE.exec(normalized);
+  let source = 'global';
+  if (!match) {
+    match = WORKSPACE_CUSTOM_SKILL_RE.exec(normalized);
+    source = 'workspace';
+  }
+  if (!match) return null;
+
+  const skillName = String(match[1] || '').trim();
+  if (!skillName || skillName === '.' || skillName === '..') return null;
+
+  return { name: skillName, source };
+}
+
 function extractToolDetails(toolCalls) {
   if (!Array.isArray(toolCalls)) return [];
   const out = [];
@@ -551,6 +597,7 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
 
   const modelsMap = new Map();
   const toolsMap = new Map();
+  const skillsMap = new Map();
   const turnsMap = new Map();
   const steps = [];
   const tokenSteps = [];
@@ -633,6 +680,39 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
     } else if (step.content !== null && step.content !== undefined) {
       const rawPreview = typeof step.content === 'string' ? step.content : JSON.stringify(step.content);
       preview = truncate(collapseWs(rawPreview), 160);
+    }
+
+    const stepFailedForSkill = statusStr === 'ERROR' || statusStr === 'CANCELED' || Boolean(errText);
+    if (stepType !== 'USER_INPUT' && !stepFailedForSkill && Array.isArray(step.tool_calls) && step.tool_calls.length > 0) {
+      for (const tc of step.tool_calls) {
+        const detected = detectCustomSkillCall(tc);
+        if (!detected) continue;
+        const skillKey = `${detected.source}:${detected.name.toLowerCase()}`;
+        let entry = skillsMap.get(skillKey);
+        if (!entry) {
+          entry = {
+            name: detected.name,
+            source: detected.source,
+            count: 0,
+            first_step_index: stepIdx,
+            last_step_index: stepIdx,
+            first_timestamp: tsSec,
+            last_timestamp: tsSec,
+            _turnsSet: new Set(),
+          };
+          skillsMap.set(skillKey, entry);
+        }
+        entry.count += 1;
+        if (stepIdx < entry.first_step_index) entry.first_step_index = stepIdx;
+        if (stepIdx > entry.last_step_index) entry.last_step_index = stepIdx;
+        if (tsSec > 0) {
+          if (entry.first_timestamp === 0 || tsSec < entry.first_timestamp) entry.first_timestamp = tsSec;
+          if (tsSec > entry.last_timestamp) entry.last_timestamp = tsSec;
+        }
+        if (userTurnCount > 0) {
+          entry._turnsSet.add(userTurnCount);
+        }
+      }
     }
 
     const uncachedIn = safeNonNegInt(step.input_tokens);
@@ -809,6 +889,30 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
   const toolsList = Array.from(toolsMap.entries())
     .map(([name, count]) => ({ name, count }))
     .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  const skillsList = Array.from(skillsMap.values())
+    .map((sk) => {
+      const turns = Array.from(sk._turnsSet).sort((a, b) => a - b);
+      return {
+        name: sk.name,
+        source: sk.source,
+        count: sk.count,
+        first_turn: turns.length > 0 ? turns[0] : 0,
+        last_turn: turns.length > 0 ? turns[turns.length - 1] : 0,
+        turns,
+        first_step_index: sk.first_step_index,
+        last_step_index: sk.last_step_index,
+        first_timestamp: sk.first_timestamp,
+        last_timestamp: sk.last_timestamp,
+        in_latest_turn: Boolean(userTurnCount > 0 && turns.includes(userTurnCount)),
+      };
+    })
+    .sort(
+      (a, b) =>
+        b.last_step_index - a.last_step_index ||
+        a.name.localeCompare(b.name) ||
+        a.source.localeCompare(b.source),
+    );
+  const latestTurnSkills = Array.from(new Set(skillsList.filter((s) => s.in_latest_turn).map((s) => s.name)));
   const turnsList = Array.from(turnsMap.keys())
     .sort((a, b) => a - b)
     .map((k) => turnsMap.get(k));
@@ -879,6 +983,9 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
     token_trend: tokenTrend,
     models: modelsList,
     tools: toolsList,
+    skills_count: skillsList.length,
+    latest_turn_skills: latestTurnSkills,
+    skills: skillsList,
     turns: turnsList,
     steps: modelSteps,
   };

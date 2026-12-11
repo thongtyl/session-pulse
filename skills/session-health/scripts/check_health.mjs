@@ -80,6 +80,10 @@ export function buildHealthSummary(report, apiTitle = null) {
     }));
 
   const topTools = (Array.isArray(report.tools) ? report.tools : []).slice(0, 5);
+  const skills = Array.isArray(report.skills) ? report.skills : [];
+  const latestTurnSkills = Array.isArray(report.latest_turn_skills)
+    ? Array.from(new Set(report.latest_turn_skills))
+    : Array.from(new Set(skills.filter((s) => s && s.in_latest_turn).map((s) => s.name)));
   const missEvents = Array.isArray(report.cache_miss_events) ? report.cache_miss_events : [];
   const distinctModels = [];
   for (const s of steps) {
@@ -120,6 +124,9 @@ export function buildHealthSummary(report, apiTitle = null) {
     errors: report.error_count || 0,
     top_heavy_steps: topHeavySteps,
     top_tools: topTools,
+    skills_count: skills.length,
+    latest_turn_skills: latestTurnSkills,
+    skills,
     reason: opt.reason || '',
     recommendation: getActionRecommendation(report.perf_zone, opt.state),
   };
