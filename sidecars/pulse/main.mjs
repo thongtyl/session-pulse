@@ -15,11 +15,13 @@ import {
   loadConfig,
   scanRecentSessions,
 } from './analyzer.mjs';
+import { createPreferencesStore, parsePrefsPayload, resolvePreferencesPath } from './preferences.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HTML_PATH = join(HERE, 'index.html');
 const CONFIG_PATH = join(HERE, 'config.json');
 const ANALYZER_PATH = join(HERE, 'analyzer.mjs');
+const prefsStore = createPreferencesStore(resolvePreferencesPath());
 
 const GEMINI_DIR = process.env.ANTIGRAVITY_GEMINI_DIR || join(homedir(), '.gemini');
 const BRAIN_SOURCES = [
@@ -90,13 +92,15 @@ async function fileStamp(filePath) {
 }
 
 async function getSessionReport(conversationId) {
+  const prefsPromise = prefsStore.load();
   if (!isValidConversationId(conversationId)) {
-    return { ok: false, error: 'no-conversation' };
+    const prefsRes = await prefsPromise;
+    return { ok: false, error: 'no-conversation', preferences: prefsRes.preferences };
   }
   const cleanId = conversationId.trim();
-  const found = await findTranscript(cleanId);
+  const [found, prefsRes] = await Promise.all([findTranscript(cleanId), prefsPromise]);
   if (!found) {
-    return { ok: false, error: 'no-transcript', session_id: cleanId };
+    return { ok: false, error: 'no-transcript', session_id: cleanId, preferences: prefsRes.preferences };
   }
 
   const [tStamp, cStamp, aStamp] = await Promise.all([
@@ -112,7 +116,7 @@ async function getSessionReport(conversationId) {
     cache.delete(cleanId);
     cache.set(cleanId, cached);
     const apiTitle = await getApiTitle(cleanId);
-    return applyTitle(cached.data, apiTitle);
+    return { ...applyTitle(cached.data, apiTitle), preferences: prefsRes.preferences };
   }
 
   const [config, apiTitle] = await Promise.all([
@@ -121,7 +125,7 @@ async function getSessionReport(conversationId) {
   ]);
   const report = await analyzeTranscriptFile(found.path, cleanId, config);
   if (!report.ok) {
-    return report;
+    return { ...report, preferences: prefsRes.preferences };
   }
 
   const data = {
@@ -135,7 +139,7 @@ async function getSessionReport(conversationId) {
   if (cache.size > MAX_CACHE_SIZE) {
     cache.delete(cache.keys().next().value);
   }
-  return applyTitle(data, apiTitle);
+  return { ...applyTitle(data, apiTitle), preferences: prefsRes.preferences };
 }
 
 async function getHistoryReport(rawLimit, currentConversationId) {
@@ -213,5 +217,44 @@ app.api('/api/history', async (data) => {
     };
   }
 }, 'GET');
+
+app.api('/api/preferences', async () => {
+  try {
+    const res = await prefsStore.load();
+    if (!res.ok) {
+      return new Response(JSON.stringify(res), {
+        status: 500,
+        contentType: 'application/json; charset=utf-8',
+      });
+    }
+    return { ok: true, preferences: res.preferences };
+  } catch (err) {
+    return {
+      ok: false,
+      error: 'failed',
+      message: `Lỗi đọc cài đặt (${err?.code || 'INTERNAL_ERROR'}).`,
+    };
+  }
+}, 'GET');
+
+app.api('/api/preferences/save', async (data) => {
+  try {
+    const patch = parsePrefsPayload(data);
+    const result = await prefsStore.update(patch);
+    if (!result.ok) {
+      return new Response(JSON.stringify(result), {
+        status: result.error === 'write-failed' || result.error === 'read-failed' ? 500 : 400,
+        contentType: 'application/json; charset=utf-8',
+      });
+    }
+    return { ok: true, preferences: result.preferences };
+  } catch (err) {
+    return {
+      ok: false,
+      error: 'failed',
+      message: `Lỗi lưu cài đặt (${err?.code || 'INTERNAL_ERROR'}).`,
+    };
+  }
+}, 'POST');
 
 app.run();

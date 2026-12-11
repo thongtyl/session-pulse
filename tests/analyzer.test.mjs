@@ -15,6 +15,13 @@ import {
   scanRecentSessions,
   summarizeSessionHistory,
 } from '../sidecars/pulse/analyzer.mjs';
+import {
+  createPreferencesStore,
+  DEFAULT_PREFERENCES,
+  mergePreferences,
+  parsePrefsPayload,
+  resolvePreferencesPath,
+} from '../sidecars/pulse/preferences.mjs';
 
 const VALID_UUID = '11111111-2222-4333-8444-555555555555';
 
@@ -2227,4 +2234,409 @@ test('GC-P01..P03, GC-P05 & FM-P02..P04 (v3.0 Slice 2A): Handoff presets, EN/VI 
   assert.match(skillMd, /^---\r?\nname:\s*session-health\r?\ndescription:\s*Check\b/i);
   assert.match(skillMd, /same language|user's language/i);
   assert.doesNotMatch(skillMd, /https?:\/\//i);
+});
+
+test('GC-S01..S05 & FM-S01..S05: persistent preferences store, path resolution, partial updates, and validation', async () => {
+  // GC-S02: Path resolution prefers ANTIGRAVITY_EXECUTABLE_DATA_DIR and falls back outside plugin dir
+  const execDir = join(tmpdir(), 'agy-exec-data-dir');
+  assert.equal(
+    resolvePreferencesPath({ env: { ANTIGRAVITY_EXECUTABLE_DATA_DIR: execDir }, home: 'C:\\Users\\Demo' }),
+    join(execDir, 'preferences.json'),
+  );
+  const geminiFallback = resolvePreferencesPath({
+    env: { ANTIGRAVITY_GEMINI_DIR: join(tmpdir(), 'demo-gemini') },
+    home: 'C:\\Users\\Demo',
+  });
+  assert.equal(geminiFallback, join(tmpdir(), 'demo-gemini', 'config', 'session-pulse-preferences.json'));
+  assert.equal(
+    resolvePreferencesPath({ env: { ANTIGRAVITY_EXECUTABLE_DATA_DIR: 'relative/path' }, home: join(tmpdir(), 'h') }),
+    join(tmpdir(), 'h', '.gemini', 'config', 'session-pulse-preferences.json'),
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), 'sp-prefs-'));
+  try {
+    const prefsPath = join(dir, 'nested', 'preferences.json');
+    const store = createPreferencesStore(prefsPath);
+
+    // FM-S01: Missing file returns clean defaults without throwing
+    const initRes = await store.load();
+    assert.equal(initRes.ok, true);
+    assert.equal(initRes.exists, false);
+    assert.deepEqual(initRes.preferences, DEFAULT_PREFERENCES);
+
+    // GC-S01: Save all 5 preference groups and reload from a brand new store instance
+    const saveAll = await store.update({
+      lang: 'vi',
+      viewMode: 'detail',
+      handoff: { preset: 'custom', custom: 'Update docs/HANDOFF.md' },
+      thresholds: { perfWarn: 120_000, perfCrit: 250_000 },
+      appearance: {
+        themeMode: 'dark',
+        preset: 'emerald',
+        accentColor: '',
+        chartCache: '#0d9488',
+        chartNew: '#d97706',
+        chartOut: '#2563eb',
+      },
+    });
+    assert.equal(saveAll.ok, true);
+    assert.equal(saveAll.preferences.lang, 'vi');
+    assert.equal(saveAll.preferences.viewMode, 'detail');
+    assert.deepEqual(saveAll.preferences.handoff, { preset: 'custom', custom: 'Update docs/HANDOFF.md' });
+    assert.deepEqual(saveAll.preferences.thresholds, { perfWarn: 120_000, perfCrit: 250_000 });
+    assert.equal(saveAll.preferences.appearance.themeMode, 'dark');
+    assert.equal(saveAll.preferences.appearance.preset, 'emerald');
+
+    const freshStore = createPreferencesStore(prefsPath);
+    const reloaded = await freshStore.load();
+    assert.equal(reloaded.ok, true);
+    assert.equal(reloaded.exists, true);
+    assert.deepEqual(reloaded.preferences, saveAll.preferences);
+
+    // GC-S03: Partial update only updates requested keys and preserves others
+    const partial = await freshStore.update({ lang: 'en' });
+    assert.equal(partial.ok, true);
+    assert.equal(partial.preferences.lang, 'en');
+    assert.equal(partial.preferences.viewMode, 'detail');
+    assert.deepEqual(partial.preferences.handoff, { preset: 'custom', custom: 'Update docs/HANDOFF.md' });
+    assert.deepEqual(partial.preferences.thresholds, { perfWarn: 120_000, perfCrit: 250_000 });
+
+    // GC-S04: Resetting thresholds or handoff clears/resets only that slice
+    const resetHandoff = await freshStore.update({ handoff: { preset: 'universal', custom: '' }, thresholds: null });
+    assert.equal(resetHandoff.ok, true);
+    assert.deepEqual(resetHandoff.preferences.handoff, { preset: 'universal', custom: '' });
+    assert.equal(resetHandoff.preferences.thresholds, null);
+    assert.equal(resetHandoff.preferences.lang, 'en');
+
+    // FM-S02: Independent assertions for invalid lang, thresholds, appearance, empty patch, and prototype pollution
+    assert.deepEqual(mergePreferences(resetHandoff.preferences, { lang: 'fr' }), { ok: false, error: 'invalid-lang' });
+    assert.deepEqual(
+      mergePreferences(resetHandoff.preferences, { thresholds: { perfWarn: 300_000, perfCrit: 100_000 } }),
+      { ok: false, error: 'invalid-thresholds' },
+    );
+    assert.deepEqual(
+      mergePreferences(resetHandoff.preferences, { thresholds: { perfWarn: true, perfCrit: 200_000 } }),
+      { ok: false, error: 'invalid-thresholds' },
+    );
+    assert.deepEqual(
+      mergePreferences(resetHandoff.preferences, { appearance: { themeMode: 'neon', preset: 'blue' } }),
+      { ok: false, error: 'invalid-theme-mode' },
+    );
+    assert.deepEqual(
+      mergePreferences(resetHandoff.preferences, { appearance: { themeMode: 'dark', preset: 'rainbow' } }),
+      { ok: false, error: 'invalid-accent-preset' },
+    );
+    assert.deepEqual(mergePreferences(resetHandoff.preferences, { unknownKey: 1 }), { ok: false, error: 'empty-patch' });
+
+    const protoPatch = JSON.parse('{"lang":"vi","__proto__":{"polluted":true}}');
+    const protoResult = mergePreferences(resetHandoff.preferences, protoPatch);
+    assert.equal(protoResult.ok, true);
+    assert.equal(({}).polluted, undefined);
+
+    const badHex = mergePreferences(resetHandoff.preferences, {
+      appearance: { themeMode: 'dark', preset: 'custom', accentColor: 'javascript:alert(1)' },
+    });
+    assert.equal(badHex.ok, true);
+    assert.equal(badHex.preferences.appearance.accentColor, '');
+
+    // parsePrefsPayload handles object, raw JSON string, wrapped payload string, and malformed JSON
+    assert.deepEqual(parsePrefsPayload({ lang: 'vi' }), { lang: 'vi' });
+    assert.deepEqual(parsePrefsPayload('{"lang":"en"}'), { lang: 'en' });
+    assert.deepEqual(parsePrefsPayload({ payload: '{"viewMode":"detail"}' }), { viewMode: 'detail' });
+    assert.equal(parsePrefsPayload('{bad-json'), null);
+
+    // FM-S03: Reject oversized custom handoff prompt (> 16KB)
+    const hugePrompt = await freshStore.update({
+      handoff: { preset: 'custom', custom: 'x'.repeat(16_385) },
+    });
+    assert.equal(hugePrompt.ok, false);
+    assert.equal(hugePrompt.error, 'custom-too-long');
+
+    // FM-S05: Concurrent updates serialize cleanly without losing either field
+    const [c1, c2] = await Promise.all([
+      freshStore.update({ lang: 'vi' }),
+      freshStore.update({ viewMode: 'compact' }),
+    ]);
+    assert.equal(c1.ok, true);
+    assert.equal(c2.ok, true);
+    const afterConcurrent = await freshStore.load();
+    assert.equal(afterConcurrent.preferences.lang, 'vi');
+    assert.equal(afterConcurrent.preferences.viewMode, 'compact');
+
+    // FM-S01: Corrupted JSON on disk recovers cleanly to defaults
+    writeFileSync(prefsPath, '{not-valid-json', 'utf8');
+    const corrupted = await freshStore.load();
+    assert.equal(corrupted.ok, true);
+    assert.equal(corrupted.exists, false);
+    assert.deepEqual(corrupted.preferences, DEFAULT_PREFERENCES);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('GC-S04 & GC-S05 & FM-S04: main.mjs routes and index.html frontend persistence hydration, debounce, race guard, and error surface', async () => {
+  const mainSrc = readFileSync(new URL('../sidecars/pulse/main.mjs', import.meta.url), 'utf8');
+  assert.match(mainSrc, /\/api\/preferences/);
+  assert.match(mainSrc, /\/api\/preferences\/save/);
+  assert.match(mainSrc, /preferences:/);
+
+  const html = readFileSync(new URL('../sidecars/pulse/index.html', import.meta.url), 'utf8');
+  const scriptBody = html.match(/<script>([\s\S]*?)<\/script>/i)[1];
+
+  const storageMap = new Map();
+  const elements = new Map();
+  const fetchCalls = [];
+  const clipboardCalls = [];
+  const timers = new Map();
+  let nextTimerId = 1;
+  let deferredSessionResolve = null;
+  let saveHandler = async () => ({ ok: true, status: 200, async json() { return { ok: true }; } });
+
+  const makeClassList = () => {
+    const set = new Set();
+    return {
+      add: (...cls) => cls.forEach((c) => set.add(c)),
+      remove: (...cls) => cls.forEach((c) => set.delete(c)),
+      toggle: (c, force) => {
+        if (force === undefined) { if (set.has(c)) set.delete(c); else set.add(c); }
+        else if (force) set.add(c);
+        else set.delete(c);
+      },
+      contains: (c) => set.has(c),
+    };
+  };
+
+  const makeEl = (id = '', dataset = {}) => {
+    const attrs = new Map();
+    const listeners = new Map();
+    let _innerHTML = '';
+    const el = {
+      id,
+      dataset: { ...dataset },
+      style: { props: new Map(), setProperty(k, v) { this.props.set(k, String(v)); }, removeProperty(k) { this.props.delete(k); } },
+      hidden: false,
+      disabled: false,
+      open: false,
+      value: '',
+      textContent: '',
+      title: '',
+      scrollTop: 0,
+      children: [],
+      className: '',
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, targetEl = el) {
+        for (const fn of listeners.get(type) || []) fn({ target: targetEl });
+      },
+      querySelectorAll(sel) {
+        if (sel.includes('data-lang')) return el.children.filter((c) => c.dataset.lang);
+        if (sel.includes('data-handoff-preset')) return el.children.filter((c) => c.dataset.handoffPreset);
+        if (sel.includes('data-view-mode')) return el.children.filter((c) => c.dataset.viewMode);
+        if (sel.startsWith('.')) return el.children.filter((c) => c.className.split(/\s+/).includes(sel.slice(1)));
+        return el.children;
+      },
+      closest(sel) {
+        if (sel === '[data-lang]' && el.dataset.lang) return el;
+        if (sel === '[data-handoff-preset]' && el.dataset.handoffPreset) return el;
+        if (sel === '[data-view-mode]' && el.dataset.viewMode) return el;
+        if (sel === '.seg-btn' && el.className.includes('seg-btn')) return el;
+        return null;
+      },
+      focus() {}, select() {}, scrollIntoView() {}, contains() { return false; },
+    };
+    el.classList = makeClassList();
+    Object.defineProperty(el, 'innerHTML', {
+      get() { return _innerHTML; },
+      set(v) { _innerHTML = String(v ?? ''); },
+    });
+    if (id) elements.set(id, el);
+    return el;
+  };
+
+  for (const id of [
+    'liveDot', 'viewModeBar', 'modelBadge', 'btnRefresh', 'stateBanner', 'appView',
+    'compactView', 'compactHeader', 'compactMetaBar', 'compactIdleBadge', 'compactBar', 'compactCols',
+    'compactIdleHint', 'compactFooterHint', 'btnCopyHandoffCompact', 'btnGoDetail',
+    'detailView', 'statusHeader', 'statusRing', 'statusHeroInfo', 'statusBody',
+    'btnCopyHandoff', 'copyFeedback', 'copyFallbackBox', 'accDetails', 'trendBadge',
+    'chartSvgHost', 'chartTip', 'tabsBar', 'tabPanel', 'settingsMeta',
+    'inpPerfWarn', 'inpPerfCrit', 'btnApplyThresholds', 'btnResetThresholds',
+    'settingsMsg', 'themeModeBar', 'accentPresetBar', 'inpAccentColor',
+    'inpColorCache', 'inpColorNew', 'inpColorOut', 'btnResetAppearance',
+    'accSettings', 'langBar', 'handoffPresetBar', 'handoffHint', 'inpHandoffCustom',
+    'btnResetHandoff', 'prefsSyncStatus', 'prefsToast',
+  ]) makeEl(id);
+
+  elements.get('accSettings').open = false;
+  elements.get('prefsToast').hidden = true;
+
+  const btnLangEn = makeEl('', { lang: 'en' }); btnLangEn.className = 'seg-btn';
+  const btnLangVi = makeEl('', { lang: 'vi' }); btnLangVi.className = 'seg-btn';
+  elements.get('langBar').children = [btnLangEn, btnLangVi];
+
+  const btnPresetUni = makeEl('', { handoffPreset: 'universal' }); btnPresetUni.className = 'seg-btn';
+  const btnPresetCustom = makeEl('', { handoffPreset: 'custom' }); btnPresetCustom.className = 'seg-btn';
+  elements.get('handoffPresetBar').children = [btnPresetUni, btnPresetCustom];
+
+  const btnViewCompact = makeEl('', { viewMode: 'compact' }); btnViewCompact.className = 'seg-btn';
+  const btnViewDetail = makeEl('', { viewMode: 'detail' }); btnViewDetail.className = 'seg-btn';
+  elements.get('viewModeBar').children = [btnViewCompact, btnViewDetail];
+
+  const doc = {
+    hidden: false, activeElement: null,
+    documentElement: makeEl('html'), body: makeEl('body'), head: makeEl('head'),
+    getElementById: (id) => elements.get(id) || null,
+    createElement: () => makeEl(),
+  };
+
+  const sessionPayload = {
+    ok: true,
+    session_id: VALID_UUID,
+    title: 'Hydration test',
+    last_model: 'gemini-4-neon-high',
+    primary_model: 'gemini-4-neon-high',
+    context_window: 1_000_000,
+    perf_warn: 150_000,
+    perf_crit: 300_000,
+    config_perf_warn: 150_000,
+    config_perf_crit: 300_000,
+    default_lang: 'en',
+    last_step_timestamp: Math.floor(Date.now() / 1000) - 5,
+    user_turn_count: 1,
+    token_step_count: 1,
+    tool_call_count: 0,
+    error_count: 0,
+    cache_miss_count: 0,
+    tokens_reloaded_by_miss: 0,
+    model_switch_count: 0,
+    cache_miss_events: [],
+    totals: {
+      base_context: 10_000, session_growth: 0, current_context: 10_000, peak_context: 10_000,
+      tokens_saved_by_cache: 0, cache_hit_pct: 0, total_input_tokens: 10_000,
+      total_uncached_input_tokens: 10_000, total_cache_read_tokens: 0, total_output_tokens: 200,
+    },
+    optimum: { zone: 'green', score: 100, label: 'Mới bắt đầu', advice: 'OK', reason: 'OK' },
+    steps: [{ step_index: 1, turn_index: 1, has_usage: true, delta_context: 10_000, uncached_input_tokens: 10_000, cached_tokens: 0, output_tokens: 200, cache_hit_rate: 0, tools: [] }],
+    turns: [{ turn_index: 1, step_count: 1, total_tokens: 10_200, uncached_input_tokens: 10_000, output_tokens: 200, text: 'Hi' }],
+    preferences: {
+      version: 1,
+      lang: 'vi',
+      viewMode: 'detail',
+      handoff: { preset: 'custom', custom: 'Save to docs/HANDOFF.md' },
+      thresholds: { perfWarn: 120_000, perfCrit: 250_000 },
+      appearance: { themeMode: 'dark', preset: 'emerald', accentColor: '', chartCache: '', chartNew: '', chartOut: '' },
+    },
+  };
+
+  const sandbox = {
+    window: {
+      sidecar: {
+        conversationId: VALID_UUID,
+        async fetch(url, opts = {}) {
+          fetchCalls.push({ url, opts });
+          if (url === '/api/preferences/save') {
+            return saveHandler(opts);
+          }
+          if (deferredSessionResolve) {
+            return new Promise((resolve) => { deferredSessionResolve = resolve; });
+          }
+          return { ok: true, status: 200, async json() { return sessionPayload; } };
+        },
+      },
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+    },
+    document: doc,
+    location: { search: '' },
+    localStorage: {
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => storageMap.set(k, String(v)),
+      removeItem: (k) => storageMap.delete(k),
+    },
+    navigator: { clipboard: { async writeText(txt) { clipboardCalls.push(txt); } } },
+    getComputedStyle: () => ({ getPropertyValue: () => '', backgroundColor: '' }),
+    setInterval: () => 1,
+    setTimeout: (fn, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout: (id) => { timers.delete(id); },
+    URLSearchParams, Date, Math, Number, String, Boolean, Array, Set, Object, JSON,
+  };
+  sandbox.globalThis = sandbox;
+
+  // Hold initial /api/session response to test pre-hydration dirtyPrefKeys protection
+  deferredSessionResolve = true;
+  vm.runInNewContext(scriptBody, sandbox);
+
+  // User clicks Compact->Detail before /api/session responds; backend has viewMode='detail', user clicks 'compact' after switching
+  elements.get('viewModeBar').dispatch('click', btnViewDetail);
+  elements.get('viewModeBar').dispatch('click', btnViewCompact);
+  assert.equal(elements.get('compactView').hidden, false);
+
+  // Now resolve initial /api/session with backend preferences (viewMode='detail', lang='vi', custom handoff)
+  const resolveFn = deferredSessionResolve;
+  deferredSessionResolve = null;
+  resolveFn({ ok: true, status: 200, async json() { return sessionPayload; } });
+  await new Promise((r) => setTimeout(r, 20));
+
+  // dirtyPrefKeys keeps user's pre-hydration viewMode ('compact'), while hydrating lang='vi' & custom handoff
+  assert.equal(elements.get('compactView').hidden, false);
+  assert.equal(doc.documentElement.lang, 'vi');
+  assert.equal(elements.get('inpHandoffCustom').value, 'Save to docs/HANDOFF.md');
+  assert.equal(storageMap.get('sessionPulse.lang.v1'), 'vi');
+
+  // Debounce 350ms test on inpHandoffCustom: typing twice only schedules 1 timer, zero POSTs until timer fires
+  const savesBeforeInput = fetchCalls.filter((c) => c.url === '/api/preferences/save').length;
+  elements.get('inpHandoffCustom').value = 'Draft 1';
+  elements.get('inpHandoffCustom').dispatch('input');
+  elements.get('inpHandoffCustom').value = 'Draft 2';
+  elements.get('inpHandoffCustom').dispatch('input');
+  assert.equal(fetchCalls.filter((c) => c.url === '/api/preferences/save').length, savesBeforeInput);
+  const debounceTimers = [...timers.entries()].filter(([, t]) => t.ms === 350);
+  assert.equal(debounceTimers.length, 1);
+
+  // Clicking Copy Handoff flushes the pending 350ms timer immediately and cancels it
+  elements.get('btnCopyHandoff').dispatch('click');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal([...timers.values()].filter((t) => t.ms === 350).length, 0);
+  const flushedSave = fetchCalls.filter((c) => c.url === '/api/preferences/save').at(-1);
+  assert.deepEqual(JSON.parse(flushedSave.opts.body), { handoff: { preset: 'custom', custom: 'Draft 2' } });
+  assert.equal(clipboardCalls[0], 'Draft 2');
+
+  // Out-of-order response race: older failing save resolving AFTER newer succeeding save must NOT clobber status
+  let resolveSlowFail;
+  let callNum = 0;
+  saveHandler = () => {
+    callNum += 1;
+    if (callNum === 1) {
+      return new Promise((r) => {
+        resolveSlowFail = () => r({ ok: false, status: 500, async json() { return { ok: false, error: 'write-failed', message: 'EACCES' }; } });
+      });
+    }
+    return Promise.resolve({ ok: true, status: 200, async json() { return { ok: true }; } });
+  };
+  elements.get('langBar').dispatch('click', btnLangEn); // seq 1 (slow fail)
+  elements.get('langBar').dispatch('click', btnLangVi); // seq 2 (fast ok)
+  await new Promise((r) => setTimeout(r, 10));
+  assert.match(elements.get('prefsSyncStatus').textContent, /Đã lưu/);
+  resolveSlowFail();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.match(elements.get('prefsSyncStatus').textContent, /Đã lưu/);
+
+  // Non-2xx HTTP 400 error body is parsed and surfaced in #prefsToast when #accSettings is collapsed
+  saveHandler = async () => ({
+    ok: false,
+    status: 400,
+    async json() { return { ok: false, error: 'custom-too-long', message: 'Too long' }; },
+  });
+  elements.get('accSettings').open = false;
+  elements.get('langBar').dispatch('click', btnLangEn);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(elements.get('prefsToast').hidden, false);
+  assert.match(elements.get('prefsToast').textContent, /16384/);
 });

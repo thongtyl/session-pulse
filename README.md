@@ -2,7 +2,7 @@
 
 Real-time **Pure Token** context health monitor, cache hygiene forensics, multi-session history comparison, and one-click handoff assistant for **Google Antigravity**.
 
-- **100% Local & Read-Only:** Reads local `transcript.jsonl` files only. Zero outbound network calls, zero telemetry, zero file writes/deletes, zero external npm dependencies (Pure Node.js).
+- **100% Local & Safe:** Reads local `transcript.jsonl` files read-only and persists only the plugin's own UI preferences locally (either `ANTIGRAVITY_EXECUTABLE_DATA_DIR/preferences.json` or `~/.gemini/config/session-pulse-preferences.json`). Zero outbound network calls, zero telemetry, zero external npm dependencies (Pure Node.js).
 - **Pure Token Focus:** Tracks context window usage, Base Context (Step 1) vs. Session Growth, Cache Hit Rate, Cache Miss Forensics (`model_switch`, `context_reset`, `idle_timeout`, `prefix_changed`), and multi-session Base/Peak trends.
 - **Bilingual UI:** Built-in `English` / `Tiếng Việt` toggle (defaults to `English`).
 - **Universal Handoff Presets:** Copy a self-contained handoff prompt (`Universal`), project `File Handoff`, or your own `Custom` prompt.
@@ -62,7 +62,7 @@ node --test tests/analyzer.test.mjs
 
 ## Security & Privacy Architecture
 
-- **Read-Only:** Never modifies workspace files or transcripts.
+- **Read-Only Transcripts:** Never modifies workspace files or transcripts; only writes the plugin's own UI preferences locally outside the plugin install folder (`ANTIGRAVITY_EXECUTABLE_DATA_DIR/preferences.json` or `~/.gemini/config/session-pulse-preferences.json`) so updates preserve your settings.
 - **Zero Outbound Network:** Only optional loopback RPC (`localhost` / `127.0.0.1` / `[::1]`) to `ConversationService/GetConversation` for conversation titles.
 - **No Elevated Installers:** `install.ps1` and `install.sh` only copy plugin files into `~/.gemini/config/plugins/session-pulse/`.
 

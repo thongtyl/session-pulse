@@ -1141,6 +1141,7 @@
   <div id="stateBanner" class="card">
     <div class="status-banner">Đang nạp dữ liệu phiên...</div>
   </div>
+  <div id="prefsToast" class="status-banner warn" style="margin-bottom:8px" hidden aria-live="polite"></div>
 
   <main id="appView" hidden>
     <div id="compactView">
@@ -1249,7 +1250,7 @@
             <button type="button" class="seg-btn" data-handoff-preset="custom" aria-pressed="false">Custom</button>
           </div>
           <div id="handoffHint" class="preview-txt" style="margin-top:6px"></div>
-          <textarea id="inpHandoffCustom" class="handoff-custom-box" placeholder="Nhập prompt handoff tùy chỉnh của bạn..." hidden></textarea>
+          <textarea id="inpHandoffCustom" class="handoff-custom-box" maxlength="16384" placeholder="Nhập prompt handoff tùy chỉnh của bạn..." hidden></textarea>
           <div class="settings-actions" style="margin-top:6px">
             <button id="btnResetHandoff" type="button">Khôi phục mặc định</button>
           </div>
@@ -1305,6 +1306,7 @@
             <span id="lblStatusColorNote" class="preview-txt">3 màu trạng thái (Nhẹ / Cao / Quá tải) luôn giữ chuẩn để dễ nhận biết nhanh.</span>
           </div>
         </div>
+        <div id="prefsSyncStatus" class="preview-txt" style="margin-top:8px" aria-live="polite"></div>
       </div>
     </details>
     </div>
@@ -1318,6 +1320,7 @@
       const STORAGE_VIEW_KEY = 'sessionPulse.viewMode.v1';
       const STORAGE_LANG_KEY = 'sessionPulse.lang.v1';
       const STORAGE_HANDOFF_KEY = 'sessionPulse.handoffConfig.v1';
+      const MAX_CUSTOM_HANDOFF_CHARS = 16384;
       const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
 
       const ACCENT_PRESETS = {
@@ -1379,6 +1382,9 @@
       const inpColorNew = document.getElementById('inpColorNew');
       const inpColorOut = document.getElementById('inpColorOut');
       const btnResetAppearance = document.getElementById('btnResetAppearance');
+      const accSettings = document.getElementById('accSettings');
+      const prefsSyncStatus = document.getElementById('prefsSyncStatus');
+      const prefsToast = document.getElementById('prefsToast');
 
       const COPY_BTN_DEFAULT_HTML = btnCopyHandoff.innerHTML;
       const COPY_COMPACT_BTN_DEFAULT_HTML = btnCopyHandoffCompact.innerHTML;
@@ -1392,6 +1398,12 @@
       let highlightedStepIdx = null;
       let copyResetTimer = null;
       let refreshResetTimer = null;
+      let handoffSaveTimer = null;
+      let appearanceSaveTimer = null;
+      let prefsStatusTimer = null;
+      let prefsSaveSeq = 0;
+      let prefsHydrated = false;
+      const dirtyPrefKeys = new Set();
       let themeObserver = null;
       let customThresholds = loadSavedThresholds();
       let appearance = loadSavedAppearance();
@@ -1446,6 +1458,144 @@
           localStorage.setItem(STORAGE_HANDOFF_KEY, JSON.stringify(normalizeHandoffConfig(cfg)));
         } catch {
           // ignore storage errors
+        }
+      }
+
+      function normalizeAppearanceObj(p) {
+        const base = defaultAppearance();
+        if (!p || typeof p !== 'object') return base;
+        if (p.themeMode === 'auto' || p.themeMode === 'light' || p.themeMode === 'dark') {
+          base.themeMode = p.themeMode;
+        }
+        if (p.preset === 'custom' || Object.hasOwn(ACCENT_PRESETS, p.preset)) {
+          base.preset = p.preset;
+        }
+        base.accentColor = validHex(p.accentColor);
+        base.chartCache = validHex(p.chartCache);
+        base.chartNew = validHex(p.chartNew);
+        base.chartOut = validHex(p.chartOut);
+        return base;
+      }
+
+      function showPrefsStatus(ok, customMsg = '') {
+        clearTimeout(prefsStatusTimer);
+        prefsStatusTimer = null;
+        const isEn = uiLang === 'en';
+        if (ok) {
+          if (prefsToast) {
+            prefsToast.textContent = '';
+            prefsToast.hidden = true;
+          }
+          if (prefsSyncStatus) {
+            prefsSyncStatus.textContent = customMsg || (isEn ? '✓ Saved settings to disk' : '✓ Đã lưu cài đặt xuống đĩa');
+            prefsStatusTimer = setTimeout(() => {
+              if (prefsSyncStatus) prefsSyncStatus.textContent = '';
+            }, 2500);
+          }
+        } else {
+          const errText = customMsg || (isEn ? '! Failed to persist settings to disk' : '! Chưa lưu được cài đặt xuống đĩa');
+          if (prefsSyncStatus) prefsSyncStatus.textContent = errText;
+          if (prefsToast) {
+            if (!accSettings || !accSettings.open) {
+              prefsToast.textContent = errText;
+              prefsToast.hidden = false;
+            } else {
+              prefsToast.hidden = true;
+            }
+          }
+        }
+      }
+
+      function formatPrefsError(body) {
+        if (!body || typeof body !== 'object') return '';
+        const isEn = uiLang === 'en';
+        if (body.error === 'custom-too-long') {
+          return isEn
+            ? `! Custom prompt exceeds ${MAX_CUSTOM_HANDOFF_CHARS} characters`
+            : `! Custom prompt vượt quá ${MAX_CUSTOM_HANDOFF_CHARS} ký tự`;
+        }
+        return typeof body.message === 'string' && body.message ? `! ${body.message}` : '';
+      }
+
+      async function persistPreferences(patch) {
+        const seq = ++prefsSaveSeq;
+        try {
+          const doFetch = getFetcher();
+          const res = await doFetch('/api/preferences/save', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(patch),
+          });
+          const body = res && typeof res.json === 'function'
+            ? await res.json().catch(() => null)
+            : null;
+          if (seq !== prefsSaveSeq) return false;
+          if (!res || !res.ok || (body && body.ok === false)) {
+            showPrefsStatus(false, formatPrefsError(body));
+            return false;
+          }
+          showPrefsStatus(true);
+          return true;
+        } catch {
+          if (seq !== prefsSaveSeq) return false;
+          showPrefsStatus(false);
+          return false;
+        }
+      }
+
+      function hydratePreferences(prefs) {
+        if (!prefs || typeof prefs !== 'object') return;
+        if (prefsHydrated) return;
+        prefsHydrated = true;
+        let changed = false;
+
+        if (!dirtyPrefKeys.has('lang') && (prefs.lang === 'en' || prefs.lang === 'vi')) {
+          if (uiLang !== prefs.lang || userSavedLang !== prefs.lang) {
+            uiLang = prefs.lang;
+            userSavedLang = prefs.lang;
+            saveLang(prefs.lang);
+            changed = true;
+          }
+        }
+        if (!dirtyPrefKeys.has('viewMode') && (prefs.viewMode === 'compact' || prefs.viewMode === 'detail')) {
+          if (viewMode !== prefs.viewMode) {
+            viewMode = prefs.viewMode;
+            saveViewMode(prefs.viewMode);
+            changed = true;
+          }
+        }
+        if (!dirtyPrefKeys.has('handoff') && prefs.handoff && typeof prefs.handoff === 'object') {
+          const nextHandoff = normalizeHandoffConfig(prefs.handoff);
+          if (nextHandoff.preset !== handoffConfig.preset || nextHandoff.custom !== handoffConfig.custom) {
+            handoffConfig = nextHandoff;
+            saveHandoffConfig(nextHandoff);
+            changed = true;
+          }
+        }
+        if (!dirtyPrefKeys.has('thresholds') && prefs.thresholds && typeof prefs.thresholds === 'object') {
+          const warn = Math.trunc(Number(prefs.thresholds.perfWarn));
+          const crit = Math.trunc(Number(prefs.thresholds.perfCrit));
+          if (Number.isFinite(warn) && warn > 0 && Number.isFinite(crit) && crit >= warn) {
+            if (!customThresholds || customThresholds.perfWarn !== warn || customThresholds.perfCrit !== crit) {
+              customThresholds = { perfWarn: warn, perfCrit: crit };
+              saveThresholds(customThresholds);
+              changed = true;
+            }
+          }
+        }
+        if (!dirtyPrefKeys.has('appearance') && prefs.appearance && typeof prefs.appearance === 'object') {
+          const nextApp = normalizeAppearanceObj(prefs.appearance);
+          if (JSON.stringify(nextApp) !== JSON.stringify(appearance)) {
+            appearance = nextApp;
+            saveAppearance(nextApp);
+            changed = true;
+          }
+        }
+
+        if (changed) {
+          applyViewMode();
+          applyStaticI18n();
+          syncThemeTone();
         }
       }
 
@@ -1636,18 +1786,7 @@
         try {
           const raw = localStorage.getItem(STORAGE_APPEARANCE_KEY);
           if (!raw) return base;
-          const p = JSON.parse(raw);
-          if (!p || typeof p !== 'object') return base;
-          if (p.themeMode === 'auto' || p.themeMode === 'light' || p.themeMode === 'dark') {
-            base.themeMode = p.themeMode;
-          }
-          if (p.preset === 'custom' || Object.hasOwn(ACCENT_PRESETS, p.preset)) {
-            base.preset = p.preset;
-          }
-          base.accentColor = validHex(p.accentColor);
-          base.chartCache = validHex(p.chartCache);
-          base.chartNew = validHex(p.chartNew);
-          base.chartOut = validHex(p.chartOut);
+          return normalizeAppearanceObj(JSON.parse(raw));
         } catch {
           // Ignore storage restrictions
         }
@@ -2630,6 +2769,9 @@
       }
 
       function renderAll(data) {
+        if (data && data.preferences) {
+          hydratePreferences(data.preferences);
+        }
         if (!userSavedLang && data && data.default_lang) {
           const nextDefault = normalizeLang(data.default_lang, 'vi');
           if (nextDefault !== uiLang) {
@@ -2739,13 +2881,23 @@
         renderTabContent(currentData, !changed);
       });
 
+      function flushPendingHandoffSave() {
+        if (handoffSaveTimer) {
+          clearTimeout(handoffSaveTimer);
+          handoffSaveTimer = null;
+          persistPreferences({ handoff: handoffConfig });
+        }
+      }
+
       btnCopyHandoff.addEventListener('click', () => {
         if (!currentData) return;
+        flushPendingHandoffSave();
         copyText(buildHandoffPrompt());
       });
 
       btnCopyHandoffCompact.addEventListener('click', () => {
         if (!currentData) return;
+        flushPendingHandoffSave();
         copyText(buildHandoffPrompt());
       });
 
@@ -2755,15 +2907,19 @@
         const nextMode = normalizeViewMode(btn.dataset.viewMode);
         if (nextMode === viewMode) return;
         viewMode = nextMode;
+        dirtyPrefKeys.add('viewMode');
         saveViewMode(viewMode);
         applyViewMode();
+        persistPreferences({ viewMode });
       });
 
       btnGoDetail.addEventListener('click', () => {
         viewMode = 'detail';
+        dirtyPrefKeys.add('viewMode');
         saveViewMode('detail');
         applyViewMode();
         accDetails.open = true;
+        persistPreferences({ viewMode: 'detail' });
       });
 
       btnApplyThresholds.addEventListener('click', () => {
@@ -2778,9 +2934,11 @@
         }
         const cfgWarn = Number(currentData?.config_perf_warn || currentData?.perf_warn || 150_000);
         const cfgCrit = Number(currentData?.config_perf_crit || currentData?.perf_crit || 300_000);
+        dirtyPrefKeys.add('thresholds');
         if (warn === cfgWarn && crit === cfgCrit) {
           customThresholds = null;
           saveThresholds(null);
+          persistPreferences({ thresholds: null });
           settingsMsg.textContent = isEn
             ? `Using default thresholds (${fmtTok(warn)} / ${fmtTok(crit)}).`
             : `Đang dùng đúng ngưỡng mặc định (${fmtTok(warn)} / ${fmtTok(crit)}).`;
@@ -2789,6 +2947,7 @@
         }
         customThresholds = { perfWarn: warn, perfCrit: crit };
         saveThresholds(customThresholds);
+        persistPreferences({ thresholds: customThresholds });
         if (currentData) {
           const eff = getEffectiveZoneState(currentData);
           const capNote = eff.effCrit < crit || eff.effWarn < warn
@@ -2808,7 +2967,9 @@
       btnResetThresholds.addEventListener('click', () => {
         const isEn = typeof uiLang === 'string' && uiLang === 'en';
         customThresholds = null;
+        dirtyPrefKeys.add('thresholds');
         saveThresholds(null);
+        persistPreferences({ thresholds: null });
         settingsMsg.textContent = isEn
           ? 'Restored default thresholds from config.json.'
           : 'Đã khôi phục ngưỡng mặc định từ config.json.';
@@ -2819,28 +2980,46 @@
         const btn = ev.target && ev.target.closest ? ev.target.closest('.seg-btn') : null;
         const mode = btn && btn.dataset.themeMode;
         if (mode !== 'auto' && mode !== 'light' && mode !== 'dark') return;
+        clearTimeout(appearanceSaveTimer);
+        appearanceSaveTimer = null;
         appearance.themeMode = mode;
+        dirtyPrefKeys.add('appearance');
         saveAppearance(appearance);
         syncThemeTone();
+        persistPreferences({ appearance });
       });
 
       accentPresetBar.addEventListener('click', (ev) => {
         const dot = ev.target && ev.target.closest ? ev.target.closest('.preset-dot') : null;
         const preset = dot && dot.dataset.preset;
         if (!preset || !Object.hasOwn(ACCENT_PRESETS, preset)) return;
+        clearTimeout(appearanceSaveTimer);
+        appearanceSaveTimer = null;
         appearance.preset = preset;
         appearance.accentColor = '';
+        dirtyPrefKeys.add('appearance');
         saveAppearance(appearance);
         applyAppearanceStyles();
+        persistPreferences({ appearance });
       });
+
+      function scheduleAppearanceSave() {
+        clearTimeout(appearanceSaveTimer);
+        appearanceSaveTimer = setTimeout(() => {
+          appearanceSaveTimer = null;
+          persistPreferences({ appearance });
+        }, 250);
+      }
 
       inpAccentColor.addEventListener('input', () => {
         const hex = validHex(inpAccentColor.value);
         if (!hex) return;
         appearance.preset = 'custom';
         appearance.accentColor = hex;
+        dirtyPrefKeys.add('appearance');
         saveAppearance(appearance);
         applyAppearanceStyles();
+        scheduleAppearanceSave();
       });
 
       const bindChartColor = (inputEl, key) => {
@@ -2848,8 +3027,10 @@
           const hex = validHex(inputEl.value);
           if (!hex) return;
           appearance[key] = hex;
+          dirtyPrefKeys.add('appearance');
           saveAppearance(appearance);
           applyAppearanceStyles();
+          scheduleAppearanceSave();
         });
       };
       bindChartColor(inpColorCache, 'chartCache');
@@ -2857,9 +3038,13 @@
       bindChartColor(inpColorOut, 'chartOut');
 
       btnResetAppearance.addEventListener('click', () => {
+        clearTimeout(appearanceSaveTimer);
+        appearanceSaveTimer = null;
         appearance = defaultAppearance();
+        dirtyPrefKeys.add('appearance');
         saveAppearance(appearance);
         syncThemeTone();
+        persistPreferences({ appearance: null });
       });
 
       function resetRefreshButton() {
@@ -2879,7 +3064,20 @@
         const conversationId = getConversationId();
         if (!conversationId) {
           lastSig = '';
-          renderAll({ ok: false, error: 'no-conversation' });
+          let prefs = null;
+          if (!prefsHydrated) {
+            try {
+              const doFetch = getFetcher();
+              const prefRes = await doFetch('/api/preferences');
+              if (prefRes && prefRes.ok && typeof prefRes.json === 'function') {
+                const prefJson = await prefRes.json().catch(() => null);
+                if (prefJson && prefJson.preferences) prefs = prefJson.preferences;
+              }
+            } catch {
+              // ignore fallback error
+            }
+          }
+          renderAll({ ok: false, error: 'no-conversation', ...(prefs ? { preferences: prefs } : {}) });
           return false;
         }
         inFlightPromise = (async () => {
@@ -3099,10 +3297,12 @@
           if (next === uiLang) return;
           uiLang = next;
           userSavedLang = next;
+          dirtyPrefKeys.add('lang');
           saveLang(next);
           applyStaticI18n();
           if (currentData && currentData.ok) renderAll(currentData);
           if (accHistory && accHistory.open) loadHistory();
+          persistPreferences({ lang: next });
         });
       }
 
@@ -3112,24 +3312,50 @@
           if (!btn) return;
           const p = btn.dataset.handoffPreset;
           if (p !== 'universal' && p !== 'file' && p !== 'custom') return;
+          clearTimeout(handoffSaveTimer);
+          handoffSaveTimer = null;
           handoffConfig = normalizeHandoffConfig({ ...handoffConfig, preset: p });
+          dirtyPrefKeys.add('handoff');
           saveHandoffConfig(handoffConfig);
           syncHandoffSettingsUi();
+          persistPreferences({ handoff: handoffConfig });
         });
       }
 
       if (inpHandoffCustom) {
         inpHandoffCustom.addEventListener('input', () => {
-          handoffConfig = normalizeHandoffConfig({ ...handoffConfig, custom: inpHandoffCustom.value });
+          let val = String(inpHandoffCustom.value || '');
+          if (val.length > MAX_CUSTOM_HANDOFF_CHARS) {
+            val = val.slice(0, MAX_CUSTOM_HANDOFF_CHARS);
+            inpHandoffCustom.value = val;
+            const isEn = uiLang === 'en';
+            showPrefsStatus(
+              false,
+              isEn
+                ? `! Custom prompt trimmed to ${MAX_CUSTOM_HANDOFF_CHARS} characters`
+                : `! Custom prompt đã được giới hạn tối đa ${MAX_CUSTOM_HANDOFF_CHARS} ký tự`,
+            );
+          }
+          handoffConfig = normalizeHandoffConfig({ ...handoffConfig, custom: val });
+          dirtyPrefKeys.add('handoff');
           saveHandoffConfig(handoffConfig);
+          clearTimeout(handoffSaveTimer);
+          handoffSaveTimer = setTimeout(() => {
+            handoffSaveTimer = null;
+            persistPreferences({ handoff: handoffConfig });
+          }, 350);
         });
       }
 
       if (btnResetHandoff) {
         btnResetHandoff.addEventListener('click', () => {
+          clearTimeout(handoffSaveTimer);
+          handoffSaveTimer = null;
           handoffConfig = { preset: 'universal', custom: '' };
+          dirtyPrefKeys.add('handoff');
           saveHandoffConfig(handoffConfig);
           syncHandoffSettingsUi();
+          persistPreferences({ handoff: handoffConfig });
         });
       }
 
