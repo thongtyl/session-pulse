@@ -3148,3 +3148,1193 @@ test('Skills Tab CLI & UI: buildHealthSummary and index.html handle latest-turn 
     activeTimers.forEach((id) => clearTimeout(id));
   }
 });
+
+test('GC-C01 & GC-C02: CHECKPOINT immediately clears red overload with Option A estimate and syncs exact usage on next PLANNER_RESPONSE', () => {
+  // Real Antigravity /compact trace: pre-compact 377.2K -> USER_INPUT(/compact) -> SYSTEM_MESSAGE -> CHECKPOINT(DONE, in=378.9K, cache=0, out=7.1K)
+  const baseSteps = [
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-11T10:00:00Z', content: 'Start big task' },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-xhigh',
+      created_at: '2026-12-11T10:00:05Z',
+      input_tokens: 18_316,
+      cache_read_tokens: 0,
+      output_tokens: 714,
+    },
+    {
+      step_index: 2,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-xhigh',
+      created_at: '2026-12-11T10:01:00Z',
+      input_tokens: 5_000,
+      cache_read_tokens: 120_000,
+      output_tokens: 500,
+    },
+    {
+      step_index: 3,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-xhigh',
+      created_at: '2026-12-11T10:02:00Z',
+      input_tokens: 4_000,
+      cache_read_tokens: 260_000,
+      output_tokens: 600,
+    },
+    {
+      step_index: 4,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-xhigh',
+      created_at: '2026-12-11T10:03:00Z',
+      input_tokens: 3_088,
+      cache_read_tokens: 374_139,
+      output_tokens: 625,
+    },
+    { step_index: 5, type: 'USER_INPUT', created_at: '2026-12-12T11:49:12Z', content: '/compact' },
+    { step_index: 6, type: 'SYSTEM_MESSAGE', created_at: '2026-12-12T11:49:13Z', content: 'Compacting...' },
+    {
+      step_index: 7,
+      type: 'CHECKPOINT',
+      status: 'DONE',
+      created_at: '2026-12-12T11:49:13Z',
+      input_tokens: 378_895,
+      cache_read_tokens: 0,
+      output_tokens: 7_101,
+      content: '<CONTEXT_SUMMARY>...</CONTEXT_SUMMARY>',
+    },
+  ];
+
+  // GC-C01: Right after CHECKPOINT, before next prompt
+  const pendingReport = analyzeTranscriptText(makeJsonl(baseSteps), VALID_UUID, TEST_CONFIG);
+  assert.equal(pendingReport.ok, true);
+  assert.equal(pendingReport.compaction_pending, true);
+  assert.equal(pendingReport.compaction_count, 1);
+  assert.equal(pendingReport.totals.is_estimated_context, true);
+  assert.equal(pendingReport.totals.current_context, 18_316 + 7_101); // 25_417 (Base Step 1 + summary output)
+  assert.equal(pendingReport.totals.base_context, 18_316);
+  assert.equal(pendingReport.totals.session_growth, 7_101);
+  assert.equal(pendingReport.perf_zone, 'green');
+  assert.equal(pendingReport.optimum.state, 'ok');
+  assert.equal(pendingReport.optimum.compaction_pending, true);
+  assert.ok(pendingReport.optimum.score >= 80, `Expected high score after /compact, got ${pendingReport.optimum.score}`);
+  // CHECKPOINT must NOT inflate peak_context, cache_miss_count, model_switch_count, or change last_model
+  assert.equal(pendingReport.totals.peak_context, 377_227);
+  assert.equal(pendingReport.cache_miss_count, 0);
+  assert.equal(pendingReport.tokens_reloaded_by_miss, 0);
+  assert.equal(pendingReport.model_switch_count, 0);
+  assert.equal(pendingReport.last_model, 'gemini-4-neon-xhigh');
+  assert.equal(pendingReport.last_compaction.step_index, 7);
+  assert.equal(pendingReport.last_compaction.pre_compact_context, 377_227);
+  assert.equal(pendingReport.last_compaction.summary_output_tokens, 7_101);
+  assert.equal(pendingReport.last_step_timestamp, Math.floor(Date.parse('2026-12-12T11:49:13Z') / 1000));
+  assert.equal(
+    pendingReport.steps.some((s) => s.type === 'CHECKPOINT'),
+    false,
+    'CHECKPOINT must not appear in metered model steps',
+  );
+
+  // GC-C02: Next prompt arrives -> PLANNER_RESPONSE with exact post-compact context (34_327)
+  const afterNextTurn = [
+    ...baseSteps,
+    { step_index: 8, type: 'USER_INPUT', created_at: '2026-12-12T11:50:36Z', content: 'Continue work' },
+    {
+      step_index: 9,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-neon-xhigh',
+      created_at: '2026-12-12T11:50:37Z',
+      input_tokens: 34_327,
+      cache_read_tokens: 0,
+      output_tokens: 863,
+    },
+  ];
+  const syncedReport = analyzeTranscriptText(makeJsonl(afterNextTurn), VALID_UUID, TEST_CONFIG);
+  assert.equal(syncedReport.compaction_pending, false);
+  assert.equal(syncedReport.compaction_count, 1);
+  assert.equal(syncedReport.totals.is_estimated_context, false);
+  assert.equal(syncedReport.totals.current_context, 34_327);
+  assert.equal(syncedReport.perf_zone, 'green');
+  assert.equal(syncedReport.cache_miss_count, 1);
+  assert.equal(syncedReport.cache_miss_events[0].step_index, 9);
+  assert.equal(syncedReport.cache_miss_events[0].cause, 'context_reset');
+  assert.equal(syncedReport.tokens_reloaded_by_miss, 34_327);
+});
+
+test('GC-C03 & FM-C01..FM-C04: multiple compactions, non-DONE checkpoints, zero/missing tokens, missing model, and post-checkpoint USER_INPUT', async () => {
+  const { buildHealthSummary } = await import('../skills/session-health/scripts/check_health.mjs');
+  // FM-C01: RUNNING / PENDING / ERROR / CANCELED CHECKPOINT must NOT activate compaction_pending
+  for (const badStatus of ['RUNNING', 'PENDING', 'ERROR', 'CANCELED']) {
+    const r = analyzeTranscriptText(
+      makeJsonl([
+        { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-12T00:00:00Z', content: 'Heavy task' },
+        {
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          created_at: '2026-12-12T00:00:05Z',
+          input_tokens: 320_000,
+          cache_read_tokens: 0,
+          output_tokens: 500,
+        },
+        {
+          step_index: 2,
+          type: 'CHECKPOINT',
+          status: badStatus,
+          created_at: '2026-12-12T00:01:00Z',
+          input_tokens: 325_000,
+          cache_read_tokens: 0,
+          output_tokens: 0,
+        },
+      ]),
+      VALID_UUID,
+      TEST_CONFIG,
+    );
+    assert.equal(r.compaction_pending, false, `Status ${badStatus} must not trigger compaction_pending`);
+    assert.equal(r.compaction_count, 0, `Status ${badStatus} must not increment compaction_count`);
+    assert.equal(r.totals.current_context, 320_000, `Status ${badStatus} must keep real context`);
+    assert.equal(r.perf_zone, 'red');
+    assert.equal(r.cache_miss_count, 0, `Status ${badStatus} CHECKPOINT must not create false cache miss`);
+  }
+
+  // FM-C02: CHECKPOINT with missing/zero output_tokens & no prior base_context -> 0, no NaN
+  const earlyZero = analyzeTranscriptText(
+    makeJsonl([
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-12T00:00:00Z', content: '/compact' },
+      { step_index: 1, type: 'CHECKPOINT', status: 'DONE', created_at: '2026-12-12T00:00:01Z' },
+    ]),
+    VALID_UUID,
+    TEST_CONFIG,
+  );
+  assert.equal(earlyZero.compaction_pending, true);
+  assert.equal(earlyZero.compaction_count, 1);
+  assert.equal(earlyZero.totals.current_context, 0);
+  assert.equal(Number.isNaN(earlyZero.totals.current_context), false);
+  assert.equal(Number.isNaN(earlyZero.optimum.score), false);
+  assert.equal(earlyZero.perf_zone, 'green');
+
+  // GC-C03 + FM-C03 + FM-C04: 2 compactions, missing model on CHECKPOINT, USER_INPUT + unmetered PLANNER_RESPONSE after 2nd CHECKPOINT keep pending=true
+  const multi = analyzeTranscriptText(
+    makeJsonl([
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-12T01:00:00Z', content: 'Work' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        created_at: '2026-12-12T01:00:05Z',
+        input_tokens: 20_000,
+        cache_read_tokens: 0,
+        output_tokens: 400,
+      },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        created_at: '2026-12-12T01:05:00Z',
+        input_tokens: 5_000,
+        cache_read_tokens: 295_000,
+        output_tokens: 400,
+      },
+      {
+        step_index: 3,
+        type: 'CHECKPOINT',
+        status: 'DONE',
+        created_at: '2026-12-12T01:06:00Z',
+        input_tokens: 310_000,
+        cache_read_tokens: 0,
+        output_tokens: 6_000,
+      },
+      { step_index: 4, type: 'USER_INPUT', created_at: '2026-12-12T01:07:00Z', content: 'Keep going' },
+      {
+        step_index: 5,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        created_at: '2026-12-12T01:07:05Z',
+        input_tokens: 32_000,
+        cache_read_tokens: 0,
+        output_tokens: 600,
+      },
+      {
+        step_index: 6,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        created_at: '2026-12-12T01:20:00Z',
+        input_tokens: 10_000,
+        cache_read_tokens: 310_000,
+        output_tokens: 700,
+      },
+      {
+        step_index: 7,
+        type: 'CHECKPOINT',
+        status: 'DONE',
+        created_at: '2026-12-12T01:21:00Z',
+        input_tokens: 330_000,
+        cache_read_tokens: 0,
+        output_tokens: 8_500,
+      },
+      // FM-C04: USER_INPUT and unmetered PLANNER_RESPONSE after CHECKPOINT do not clear compaction_pending
+      { step_index: 8, type: 'USER_INPUT', created_at: '2026-12-12T01:21:30Z', content: 'Wait...' },
+      { step_index: 9, type: 'PLANNER_RESPONSE', status: 'RUNNING', created_at: '2026-12-12T01:21:31Z' },
+    ]),
+    VALID_UUID,
+    TEST_CONFIG,
+  );
+  assert.equal(multi.compaction_count, 2);
+  assert.equal(multi.compaction_pending, true);
+  assert.equal(multi.totals.current_context, 28_500); // 20_000 + 8_500
+  assert.equal(multi.last_model, 'gemini-4-neon-high');
+  assert.equal(multi.model_switch_count, 0);
+  assert.equal(multi.totals.peak_context, 320_000);
+  const summary = buildHealthSummary(multi);
+  assert.equal(summary.compaction_pending, true);
+  assert.equal(summary.compaction_count, 2);
+  assert.equal(summary.is_estimated_context, true);
+  assert.equal(summary.current_context, 28_500);
+  assert.equal(
+    summary.top_heavy_steps.some((s) => s.step_index === 3 || s.step_index === 7),
+    false,
+    'top_heavy_steps must never include CHECKPOINT steps',
+  );
+  assert.match(summary.recommendation, /\/compact/);
+});
+
+test('GC-C04, GC-C05 & FM-C05: UI auto-updates on poll after CHECKPOINT (VI/EN, Detail/Compact, custom thresholds) and clears ~ after next turn', async () => {
+  const html = readFileSync(new URL('../sidecars/pulse/index.html', import.meta.url), 'utf8');
+  const scriptBody = html.match(/<script>([\s\S]*?)<\/script>/i)[1];
+
+  const makeEl = (id = '', extra = {}) => {
+    const classes = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    return {
+      id,
+      hidden: false,
+      disabled: false,
+      open: false,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      title: '',
+      scrollTop: 0,
+      dataset: { ...(extra.dataset || {}) },
+      style: { setProperty() {}, removeProperty() {} },
+      classList: {
+        add: (...c) => c.forEach((x) => classes.add(x)),
+        remove: (...c) => c.forEach((x) => classes.delete(x)),
+        toggle: (c, force) => (force === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (force ? classes.add(c) : classes.delete(c))),
+        contains: (c) => classes.has(c),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      dispatch: (ev, target) => {
+        for (const fn of listeners.get(ev) || []) {
+          fn({
+            target: target || { closest: () => null },
+            preventDefault() {},
+          });
+        }
+      },
+      querySelectorAll: extra.querySelectorAll || (() => []),
+      querySelector: extra.querySelector || (() => null),
+      closest(sel) {
+        if (sel === '[data-lang]' && this.dataset.lang) return this;
+        if (sel === '[data-view-mode]' && this.dataset.viewMode) return this;
+        return null;
+      },
+    };
+  };
+
+  const elements = new Map();
+  const btnLangVi = makeEl('btnLangVi', { dataset: { lang: 'vi' } });
+  const btnLangEn = makeEl('btnLangEn', { dataset: { lang: 'en' } });
+  const btnViewCompact = makeEl('btnViewCompact', { dataset: { viewMode: 'compact' } });
+  const btnViewDetail = makeEl('btnViewDetail', { dataset: { viewMode: 'detail' } });
+  elements.set('langBar', makeEl('langBar', { querySelectorAll: () => [btnLangVi, btnLangEn] }));
+  elements.set('viewModeBar', makeEl('viewModeBar', { querySelectorAll: () => [btnViewCompact, btnViewDetail] }));
+  const getOrCreateEl = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  };
+
+  const doc = {
+    hidden: false,
+    documentElement: { lang: 'vi', dataset: {}, style: { setProperty() {}, removeProperty() {} }, classList: { add() {}, remove() {}, toggle() {} } },
+    body: { classList: { add() {}, remove() {}, toggle() {} } },
+    getElementById: getOrCreateEl,
+    querySelector: () => makeEl('q'),
+    querySelectorAll: () => [],
+  };
+
+  const preCompactReport = analyzeTranscriptText(
+    makeJsonl([
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-12T00:00:00Z', content: 'Long work' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', created_at: '2026-12-12T00:00:05Z', input_tokens: 18_700, cache_read_tokens: 0, output_tokens: 500 },
+      { step_index: 2, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', created_at: '2026-12-12T00:01:00Z', input_tokens: 5_000, cache_read_tokens: 330_000, output_tokens: 500 },
+    ]),
+    VALID_UUID,
+    TEST_CONFIG,
+  );
+  const postCompactPendingReport = analyzeTranscriptText(
+    makeJsonl([
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-12T00:00:00Z', content: 'Long work' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', created_at: '2026-12-12T00:00:05Z', input_tokens: 18_700, cache_read_tokens: 0, output_tokens: 500 },
+      { step_index: 2, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', created_at: '2026-12-12T00:01:00Z', input_tokens: 5_000, cache_read_tokens: 330_000, output_tokens: 500 },
+      { step_index: 3, type: 'CHECKPOINT', status: 'DONE', created_at: '2026-12-12T00:02:00Z', input_tokens: 335_000, cache_read_tokens: 0, output_tokens: 7_000 },
+    ]),
+    VALID_UUID,
+    TEST_CONFIG,
+  );
+  const postCompactSyncedReport = analyzeTranscriptText(
+    makeJsonl([
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-12T00:00:00Z', content: 'Long work' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', created_at: '2026-12-12T00:00:05Z', input_tokens: 18_700, cache_read_tokens: 0, output_tokens: 500 },
+      { step_index: 2, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', created_at: '2026-12-12T00:01:00Z', input_tokens: 5_000, cache_read_tokens: 330_000, output_tokens: 500 },
+      { step_index: 3, type: 'CHECKPOINT', status: 'DONE', created_at: '2026-12-12T00:02:00Z', input_tokens: 335_000, cache_read_tokens: 0, output_tokens: 7_000 },
+      { step_index: 4, type: 'USER_INPUT', created_at: '2026-12-12T00:03:00Z', content: 'Next' },
+      { step_index: 5, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', created_at: '2026-12-12T00:03:05Z', input_tokens: 34_700, cache_read_tokens: 0, output_tokens: 600 },
+    ]),
+    VALID_UUID,
+    TEST_CONFIG,
+  );
+
+  let activePayload = preCompactReport;
+  let pollFn = null;
+  const storageMap = new Map();
+  const activeTimers = [];
+  const sandbox = {
+    window: {
+      sidecar: {
+        conversationId: VALID_UUID,
+        async fetch(url) {
+          if (url.startsWith('/api/session')) {
+            return { ok: true, status: 200, async json() { return activePayload; } };
+          }
+          return { ok: true, status: 200, async json() { return { ok: true }; } };
+        },
+      },
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+    },
+    document: doc,
+    location: { search: '' },
+    localStorage: {
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => storageMap.set(k, String(v)),
+      removeItem: (k) => storageMap.delete(k),
+    },
+    navigator: { clipboard: { async writeText() {} } },
+    getComputedStyle: () => ({ getPropertyValue: () => '', backgroundColor: '' }),
+    setInterval: (fn) => {
+      pollFn = fn;
+      return 1;
+    },
+    setTimeout: (fn, ms) => {
+      const id = setTimeout(fn, Math.min(Number(ms) || 0, 5));
+      activeTimers.push(id);
+      return id;
+    },
+    clearTimeout: (id) => clearTimeout(id),
+    URLSearchParams, Date, Math, Number, String, Boolean, Array, Set, Map, Object, JSON,
+  };
+  sandbox.globalThis = sandbox;
+
+  try {
+    vm.runInNewContext(scriptBody, sandbox);
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Initial pre-compact state is red 335.0K
+    assert.match(elements.get('statusHeroInfo').innerHTML, /335\.0K \/ 1\.00M/);
+    assert.match(elements.get('statusHeroInfo').innerHTML, /Ngữ cảnh quá tải/);
+
+    // GC-C04: /compact finishes -> 3s poll fires -> Detail view immediately switches to green ~25.7K
+    activePayload = postCompactPendingReport;
+    assert.equal(typeof pollFn, 'function');
+    pollFn();
+    await new Promise((r) => setTimeout(r, 25));
+
+    assert.match(elements.get('statusHeroInfo').innerHTML, /~25\.7K \/ 1\.00M/);
+    assert.match(elements.get('statusHeroInfo').innerHTML, /Đã \/compact/);
+    assert.doesNotMatch(elements.get('statusHeroInfo').innerHTML, /Ngữ cảnh quá tải/);
+    assert.match(elements.get('statusRing').innerHTML, /~3%/);
+    assert.match(elements.get('statusBody').innerHTML, /Tạm tính sau \/compact/);
+
+    // GC-C05: Compact view & EN language show ~25.7K + post-compact labels
+    elements.get('viewModeBar').dispatch('click', btnViewCompact);
+    assert.match(elements.get('compactBar').innerHTML, /~25\.7K/);
+    assert.match(elements.get('compactMetaBar').innerHTML, /Đã \/compact/);
+
+    elements.get('langBar').dispatch('click', btnLangEn);
+    assert.match(elements.get('compactMetaBar').innerHTML, /Compacted/);
+    assert.match(elements.get('compactBar').innerHTML, /~25\.7K/);
+    elements.get('viewModeBar').dispatch('click', btnViewDetail);
+    assert.match(elements.get('statusHeroInfo').innerHTML, /Compacted/);
+    assert.match(elements.get('statusBody').innerHTML, /Post-\/compact estimate/);
+
+    // FM-C05: Custom threshold (perfWarn=20K, perfCrit=100K) still classifies ~25.7K as yellow
+    getOrCreateEl('inpPerfWarn').value = '20000';
+    getOrCreateEl('inpPerfCrit').value = '100000';
+    getOrCreateEl('btnApplyThresholds').dispatch('click');
+    await new Promise((r) => setTimeout(r, 15));
+    assert.match(elements.get('statusHeroInfo').innerHTML, /pill yellow/);
+    assert.match(elements.get('statusHeroInfo').innerHTML, /~25\.7K \/ 1\.00M/);
+    getOrCreateEl('btnResetThresholds').dispatch('click');
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Next real turn arrives -> poll clears ~ and shows exact 34.7K
+    activePayload = postCompactSyncedReport;
+    pollFn();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.match(elements.get('statusHeroInfo').innerHTML, /34\.7K \/ 1\.00M/);
+    assert.doesNotMatch(elements.get('statusHeroInfo').innerHTML, /~34\.7K/);
+    assert.doesNotMatch(elements.get('statusHeroInfo').innerHTML, /Compacted · Pending/);
+  } finally {
+    activeTimers.forEach((id) => clearTimeout(id));
+  }
+});
+
+test('Audit regressions: moderate post-compact shrink (>=65%), yellow/red post-compact advice & EN pill, DONE+error checkpoint, and distinct checkpoint model', async () => {
+  // 1. Moderate shrink (>= 65% of pre-compact): 160K -> CHECKPOINT -> 110K must sync exact 110K and classify cache miss as context_reset
+  const moderateShrink = analyzeTranscriptText(
+    makeJsonl([
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-12T02:00:00Z', content: 'Moderate task' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        created_at: '2026-12-12T02:00:05Z',
+        input_tokens: 20_000,
+        cache_read_tokens: 0,
+        output_tokens: 400,
+      },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        created_at: '2026-12-12T02:01:00Z',
+        input_tokens: 5_000,
+        cache_read_tokens: 155_000,
+        output_tokens: 500,
+      },
+      {
+        step_index: 3,
+        type: 'CHECKPOINT',
+        status: 'DONE',
+        model: 'summarizer-mini', // FM-C03: distinct model on CHECKPOINT must not pollute models / last_model / model_switch_count
+        created_at: '2026-12-12T02:01:30Z',
+        input_tokens: 162_000,
+        cache_read_tokens: 0,
+        output_tokens: 7_000,
+      },
+      { step_index: 4, type: 'USER_INPUT', created_at: '2026-12-12T02:02:00Z', content: 'Attach large files' },
+      {
+        step_index: 5,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        created_at: '2026-12-12T02:02:05Z',
+        input_tokens: 110_000, // 68.75% of 160K (>= 65%)
+        cache_read_tokens: 0,
+        output_tokens: 500,
+      },
+    ]),
+    VALID_UUID,
+    TEST_CONFIG,
+  );
+  assert.equal(moderateShrink.compaction_pending, false);
+  assert.equal(moderateShrink.totals.current_context, 110_000);
+  assert.equal(moderateShrink.cache_miss_count, 1);
+  assert.equal(moderateShrink.cache_miss_events[0].cause, 'context_reset');
+  assert.equal(moderateShrink.last_model, 'gemini-4-neon-high');
+  assert.equal(moderateShrink.primary_model, 'gemini-4-neon-high');
+  assert.equal(moderateShrink.model_switch_count, 0);
+  assert.equal(moderateShrink.models.some((m) => m.model === 'summarizer-mini'), false);
+
+  // 2. FM-C01 completion: CHECKPOINT with status='DONE' but non-empty error field must NOT activate compaction_pending
+  const doneWithError = analyzeTranscriptText(
+    makeJsonl([
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-12T03:00:00Z', content: 'Task' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        created_at: '2026-12-12T03:00:05Z',
+        input_tokens: 310_000,
+        cache_read_tokens: 0,
+        output_tokens: 400,
+      },
+      {
+        step_index: 2,
+        type: 'CHECKPOINT',
+        status: 'DONE',
+        error: 'Summarizer timeout',
+        created_at: '2026-12-12T03:01:00Z',
+        input_tokens: 315_000,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+      },
+    ]),
+    VALID_UUID,
+    TEST_CONFIG,
+  );
+  assert.equal(doneWithError.compaction_pending, false);
+  assert.equal(doneWithError.compaction_count, 0);
+  assert.equal(doneWithError.error_count, 1);
+  assert.equal(doneWithError.totals.current_context, 310_000);
+
+  // 3. Minor #1: CHECKPOINT with preCompact > 0 and cCurr === 0 must not emit "xuống tạm tính ~0"
+  const zeroSummary = analyzeTranscriptText(
+    makeJsonl([
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-12T03:00:00Z', content: '/compact' },
+      {
+        step_index: 1,
+        type: 'CHECKPOINT',
+        status: 'DONE',
+        created_at: '2026-12-12T03:00:01Z',
+        input_tokens: 378_000,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+      },
+    ]),
+    VALID_UUID,
+    TEST_CONFIG,
+  );
+  assert.equal(zeroSummary.compaction_pending, true);
+  assert.equal(zeroSummary.totals.current_context, 0);
+  assert.doesNotMatch(zeroSummary.optimum.reason, /~0/);
+
+  // 4. Important #2: Post-/compact estimate landing in yellow or red must emit warning/overload advice and omit ' · Compacted' in EN red Health pill
+  const tightConfig = { ...TEST_CONFIG, perfWarn: 20_000, perfCrit: 30_000 };
+  const redPostCompact = analyzeTranscriptText(
+    makeJsonl([
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-12T04:00:00Z', content: 'Heavy base' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        model: 'claude-4-sonnet',
+        created_at: '2026-12-12T04:00:05Z',
+        input_tokens: 25_000,
+        cache_read_tokens: 0,
+        output_tokens: 500,
+      },
+      {
+        step_index: 2,
+        type: 'CHECKPOINT',
+        status: 'DONE',
+        created_at: '2026-12-12T04:01:00Z',
+        input_tokens: 150_000,
+        cache_read_tokens: 0,
+        output_tokens: 8_000, // est = 33_000 >= perfCrit (30_000) -> red
+      },
+    ]),
+    VALID_UUID,
+    tightConfig,
+  );
+  assert.equal(redPostCompact.compaction_pending, true);
+  assert.equal(redPostCompact.perf_zone, 'red');
+  assert.equal(redPostCompact.optimum.state, 'new');
+  assert.match(redPostCompact.optimum.perf_advice, /quá tải/i);
+  assert.match(redPostCompact.optimum.perf_advice, /Handoff/i);
+
+  const yellowPostCompact = analyzeTranscriptText(
+    makeJsonl([
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-12T04:00:00Z', content: 'Medium base' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        model: 'claude-4-sonnet',
+        created_at: '2026-12-12T04:00:05Z',
+        input_tokens: 18_000,
+        cache_read_tokens: 0,
+        output_tokens: 500,
+      },
+      {
+        step_index: 2,
+        type: 'CHECKPOINT',
+        status: 'DONE',
+        created_at: '2026-12-12T04:01:00Z',
+        input_tokens: 120_000,
+        cache_read_tokens: 0,
+        output_tokens: 5_000, // est = 23_000 in [20_000, 30_000) -> yellow
+      },
+    ]),
+    VALID_UUID,
+    tightConfig,
+  );
+  assert.equal(yellowPostCompact.perf_zone, 'yellow');
+  assert.match(yellowPostCompact.optimum.perf_advice, /mức cao/i);
+  assert.doesNotMatch(yellowPostCompact.optimum.perf_advice, /cân nhắc \/compact/i);
+
+  // Verify EN UI omits ' · Compacted' on red Health pill and avoids double-/compact advice on yellow
+  const html = readFileSync(new URL('../sidecars/pulse/index.html', import.meta.url), 'utf8');
+  const scriptBody = html.match(/<script>([\s\S]*?)<\/script>/i)[1];
+  const elements = new Map();
+  const makeEl = (id = '', extra = {}) => {
+    const classes = new Set();
+    const listeners = new Map();
+    return {
+      id,
+      hidden: false,
+      disabled: false,
+      open: false,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      title: '',
+      scrollTop: 0,
+      dataset: { ...(extra.dataset || {}) },
+      style: { setProperty() {}, removeProperty() {} },
+      classList: {
+        add: (...c) => c.forEach((x) => classes.add(x)),
+        remove: (...c) => c.forEach((x) => classes.delete(x)),
+        toggle: (c, force) => (force === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (force ? classes.add(c) : classes.delete(c))),
+        contains: (c) => classes.has(c),
+      },
+      setAttribute() {},
+      getAttribute: () => null,
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      dispatch: (ev, target) => {
+        for (const fn of listeners.get(ev) || []) fn({ target: target || { closest: () => null }, preventDefault() {} });
+      },
+      querySelectorAll: extra.querySelectorAll || (() => []),
+      querySelector: () => null,
+      closest: () => null,
+    };
+  };
+  const getOrCreateEl = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  };
+  const activeTimers = [];
+  const sandbox = {
+    window: {
+      sidecar: {
+        conversationId: VALID_UUID,
+        async fetch(url) {
+          if (url.startsWith('/api/session')) {
+            return { ok: true, status: 200, async json() { return { ...redPostCompact, default_lang: 'en' }; } };
+          }
+          return { ok: true, status: 200, async json() { return { ok: true }; } };
+        },
+      },
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+    },
+    document: {
+      hidden: false,
+      documentElement: { lang: 'en', dataset: {}, style: { setProperty() {}, removeProperty() {} }, classList: { add() {}, remove() {}, toggle() {} } },
+      body: { classList: { add() {}, remove() {}, toggle() {} } },
+      getElementById: getOrCreateEl,
+      querySelector: () => makeEl('q'),
+      querySelectorAll: () => [],
+    },
+    location: { search: '' },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    navigator: { clipboard: { async writeText() {} } },
+    getComputedStyle: () => ({ getPropertyValue: () => '', backgroundColor: '' }),
+    setInterval: () => 1,
+    setTimeout: (fn, ms) => {
+      const id = setTimeout(fn, Math.min(Number(ms) || 0, 5));
+      activeTimers.push(id);
+      return id;
+    },
+    clearTimeout: (id) => clearTimeout(id),
+    URLSearchParams, Date, Math, Number, String, Boolean, Array, Set, Map, Object, JSON,
+  };
+  sandbox.globalThis = sandbox;
+  try {
+    vm.runInNewContext(scriptBody, sandbox);
+    await new Promise((r) => setTimeout(r, 25));
+    assert.match(elements.get('statusHeroInfo').innerHTML, /Health: \d+\/100<\/span>/);
+    assert.doesNotMatch(elements.get('statusHeroInfo').innerHTML, /· Compacted/);
+    assert.match(elements.get('statusBody').innerHTML, /still overloaded/);
+  } finally {
+    activeTimers.forEach((id) => clearTimeout(id));
+  }
+});
+
+test('GC-V1..V3 & FM-V1..V2: Voice turn extraction cleans <voice_instructions>/<talker_agent_context>, flags is_voice, and preserves normal prose', () => {
+  // GC-V1: Initial voice turn with <voice_instructions> + <talker_agent_context> + audio media
+  const turn1Content = [
+    '<USER_REQUEST>',
+    '<voice_instructions>',
+    'With <talker_agent_context>, a live voice handles casual chat, sends tasks here, and speaks your reply.',
+    '</voice_instructions>',
+    '<talker_agent_context>',
+    '[2026-12-12T23:33:13-08:00] user: "Gần đây đang rầm rộ về podcast của Lauren Tan."',
+    '[2026-12-12T23:33:18-08:00] talker: "Để cập nhật thông tin về hiện tượng này,"',
+    '</talker_agent_context>',
+    '</USER_REQUEST>',
+    '<ADDITIONAL_METADATA>',
+    'The user has uploaded 1 audio file(s).',
+    '</ADDITIONAL_METADATA>',
+  ].join('\n');
+
+  // GC-V2: Multi-utterance voice turn with interleaved talker lines & consecutive duplicate line
+  const turn2Content = [
+    '<USER_REQUEST>',
+    '<talker_agent_context>',
+    '[2026-12-12T23:43:58-08:00] talker: "Mình đã tinh chỉnh xong skill."',
+    '[2026-12-12T23:45:26-08:00] user: "Những thứ bạn vừa lược bỏ ra"',
+    'user: "Những thứ bạn vừa lược bỏ ra"',
+    '[2026-12-12T23:45:29-08:00] talker: "Mình đã bỏ các quy trình nhóm-"',
+    '[2026-12-12T23:45:29-08:00] user: "Để cho skill gọn thì đẩy đi đâu?"',
+    '[2026-12-12T23:45:40-08:00] talker: "Để giữ nguyên tắc gọn..."',
+    '</talker_agent_context>',
+    '</USER_REQUEST>',
+  ].join('\n');
+
+  // GC-V3: Regular text turn mentioning <voice_instructions> & <talker_agent_context> in prose
+  const turn3Content = '<USER_REQUEST>\nTại sao thẻ <voice_instructions> và <talker_agent_context> lại xuất hiện trong log?\n</USER_REQUEST>';
+
+  // FM-V1: <talker_agent_context> with ONLY talker lines (no user utterances)
+  const turn4Content = [
+    '<USER_REQUEST>',
+    '<talker_agent_context>',
+    '[2026-12-12T23:46:00-08:00] talker: "Mình đang nghe đây bạn ơi."',
+    '</talker_agent_context>',
+    '</USER_REQUEST>',
+  ].join('\n');
+
+  // FM-V2: Audio media attached without <talker_agent_context>
+  const turn5Content = '<USER_REQUEST>\nNghe giúp mình đoạn audio này nhé\n</USER_REQUEST>';
+
+  const report = analyzeTranscriptText(
+    makeJsonl([
+      {
+        step_index: 0,
+        type: 'USER_INPUT',
+        created_at: '2026-12-13T07:33:18Z',
+        content: turn1Content,
+        media: [{ mime_type: 'audio/wav', uri: 'C:/tmp/a.wav' }],
+      },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        created_at: '2026-12-13T07:33:20Z',
+        input_tokens: 18_400,
+        cache_read_tokens: 0,
+        output_tokens: 500,
+      },
+      {
+        step_index: 2,
+        type: 'USER_INPUT',
+        created_at: '2026-12-13T07:45:41Z',
+        content: turn2Content,
+        media: [{ mime_type: 'audio/wav', uri: 'C:/tmp/b.wav' }],
+      },
+      {
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        created_at: '2026-12-13T07:45:42Z',
+        input_tokens: 2_500,
+        cache_read_tokens: 18_400,
+        output_tokens: 600,
+      },
+      {
+        step_index: 4,
+        type: 'USER_INPUT',
+        created_at: '2026-12-13T07:46:00Z',
+        content: turn3Content,
+      },
+      {
+        step_index: 5,
+        type: 'USER_INPUT',
+        created_at: '2026-12-13T07:46:10Z',
+        content: turn4Content,
+      },
+      {
+        step_index: 6,
+        type: 'USER_INPUT',
+        created_at: '2026-12-13T07:46:20Z',
+        content: turn5Content,
+        media: [{ mime_type: 'audio/wav', uri: 'C:/tmp/c.wav' }],
+      },
+    ]),
+    VALID_UUID,
+    TEST_CONFIG,
+  );
+
+  assert.equal(report.ok, true);
+  assert.equal(report.turns.length, 5);
+
+  // GC-V1 assertions
+  assert.equal(report.title, 'Gần đây đang rầm rộ về podcast của Lauren Tan.');
+  assert.doesNotMatch(report.title, /<voice_instructions>|<talker_agent_context>/i);
+  assert.equal(report.turns[0].text, 'Gần đây đang rầm rộ về podcast của Lauren Tan.');
+  assert.equal(report.turns[0].is_voice, true);
+
+  // GC-V2 assertions
+  assert.equal(report.turns[1].text, 'Những thứ bạn vừa lược bỏ ra · Để cho skill gọn thì đẩy đi đâu?');
+  assert.doesNotMatch(report.turns[1].text, /tinh chỉnh xong|quy trình nhóm|nguyên tắc gọn/i);
+  assert.equal(report.turns[1].is_voice, true);
+
+  // GC-V3 assertions
+  assert.equal(
+    report.turns[2].text,
+    'Tại sao thẻ <voice_instructions> và <talker_agent_context> lại xuất hiện trong log?',
+  );
+  assert.equal(report.turns[2].is_voice, false);
+
+  // FM-V1 assertions
+  assert.equal(report.turns[3].text, '[Voice]');
+  assert.equal(report.turns[3].is_voice, true);
+
+  // FM-V2 assertions
+  assert.equal(report.turns[4].text, 'Nghe giúp mình đoạn audio này nhé');
+  assert.equal(report.turns[4].is_voice, true);
+});
+
+test('Voice audit regressions: prose starting with XML tag, <voice_instructions> mentioning <talker_agent_context>, empty audio turn, and fetchConversationTitle raw XML guard', async () => {
+  const report = analyzeTranscriptText(
+    makeJsonl([
+      // Prose starting directly with <talker_agent_context> -> must stay normal text, is_voice: false
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-13T08:00:00Z', content: '<USER_REQUEST>\n<talker_agent_context> là thẻ gì vậy?\n</USER_REQUEST>' },
+      // Prose starting with <voice_instructions> mentioning <talker_agent_context> without closing block -> normal text
+      { step_index: 1, type: 'USER_INPUT', created_at: '2026-12-13T08:00:10Z', content: '<USER_REQUEST>\n<voice_instructions> và <talker_agent_context> hoạt động sao?\n</USER_REQUEST>' },
+      // Unclosed <USER_REQUEST> with <voice_instructions> mentioning <talker_agent_context> + real <talker_agent_context> + trailing <ADDITIONAL_METADATA>
+      {
+        step_index: 2,
+        type: 'USER_INPUT',
+        created_at: '2026-12-13T08:00:20Z',
+        content: [
+          '<voice_instructions>',
+          'With <talker_agent_context>, handle chat. Example:',
+          'user: "LEAKED_EXAMPLE"',
+          '</voice_instructions>',
+          '<talker_agent_context>',
+          '[2026-12-13T00:00:20-08:00] user: "Real speech"',
+          '</talker_agent_context>',
+          '<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>',
+        ].join('\n'),
+      },
+      // <voice_instructions> followed by plain typed text (no <talker_agent_context>)
+      {
+        step_index: 3,
+        type: 'USER_INPUT',
+        created_at: '2026-12-13T08:00:30Z',
+        content: '<USER_REQUEST>\n<voice_instructions>With <talker_agent_context> rules</voice_instructions>\nKiểm tra config.json\n</USER_REQUEST>',
+      },
+      // Empty content + audio/wav media (with leading whitespace in mime_type) -> '[Voice]', is_voice: true
+      {
+        step_index: 4,
+        type: 'USER_INPUT',
+        created_at: '2026-12-13T08:00:40Z',
+        content: '',
+        media: [{ mime_type: ' audio/wav ', uri: 'C:/tmp/empty.wav' }],
+      },
+    ]),
+    VALID_UUID,
+    TEST_CONFIG,
+  );
+
+  assert.equal(report.turns[0].text, '<talker_agent_context> là thẻ gì vậy?');
+  assert.equal(report.turns[0].is_voice, false);
+
+  assert.equal(report.turns[1].text, '<voice_instructions> và <talker_agent_context> hoạt động sao?');
+  assert.equal(report.turns[1].is_voice, false);
+
+  assert.equal(report.turns[2].text, 'Real speech');
+  assert.doesNotMatch(report.turns[2].text, /LEAKED_EXAMPLE|<\/voice_instructions>/);
+  assert.equal(report.turns[2].is_voice, true);
+
+  assert.equal(report.turns[3].text, 'Kiểm tra config.json');
+  assert.equal(report.turns[3].is_voice, true);
+
+  assert.equal(report.turns[4].text, '[Voice]');
+  assert.equal(report.turns[4].is_voice, true);
+
+  // fetchConversationTitle must reject raw voice XML in both annotations.title and state.summary
+  const fakeEnv = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387', ANTIGRAVITY_CSRF_TOKEN: 'tok' };
+  const makeFetch = (payload) => async () => ({ ok: true, async json() { return payload; } });
+
+  assert.equal(
+    await fetchConversationTitle(VALID_UUID, {
+      env: fakeEnv,
+      fetchImpl: makeFetch({ state: { summary: '<voice_instructions>' } }),
+    }),
+    null,
+  );
+  assert.equal(
+    await fetchConversationTitle(VALID_UUID, {
+      env: fakeEnv,
+      fetchImpl: makeFetch({ state: { summary: '<USER_REQUEST>\n<voice_instructions>raw</voice_instructions>' } }),
+    }),
+    null,
+  );
+  assert.equal(
+    await fetchConversationTitle(VALID_UUID, {
+      env: fakeEnv,
+      fetchImpl: makeFetch({ annotations: { title: '<talker_agent_context>raw' }, state: { summary: 'Clean summary' } }),
+    }),
+    'Clean summary',
+  );
+  assert.equal(
+    await fetchConversationTitle(VALID_UUID, {
+      env: fakeEnv,
+      fetchImpl: makeFetch({ annotations: { title: 'Podcast Của Lauren Tan' }, state: { summary: '<voice_instructions>' } }),
+    }),
+    'Podcast Của Lauren Tan',
+  );
+});
+
+test('GC-CS1, GC-CS2 & FM-CS (Compact Skills Tab + Voice UI Badges + Poll/Scroll/XSS/i18n)', async () => {
+  const html = readFileSync(new URL('../sidecars/pulse/index.html', import.meta.url), 'utf8');
+  const scriptBody = html.match(/<script>([\s\S]*?)<\/script>/i)[1];
+
+  // CSS & HTML structure contracts (Edge Case #5: narrow panel safety)
+  assert.match(html, /id="compactTabsBar"/);
+  assert.match(html, /id="compactTabOverviewBtn"/);
+  assert.match(html, /id="compactTabSkillsBtn"/);
+  assert.match(html, /id="compactSkillsPanel"/);
+  assert.match(html, /\.compact-tabs\b/);
+  assert.match(html, /\.compact-skills-panel\b/);
+  assert.match(html, /\.voice-pill\b/);
+  assert.match(html, /\.tag\.tag-voice\b/);
+
+  const makeEl = (id = '', extra = {}) => {
+    const classes = new Set(extra.classes || []);
+    const attrs = new Map();
+    const listeners = new Map();
+    const el = {
+      id,
+      hidden: Boolean(extra.hidden),
+      disabled: false,
+      open: false,
+      value: '',
+      textContent: extra.textContent || '',
+      innerHTML: '',
+      title: '',
+      scrollTop: 0,
+      dataset: { ...(extra.dataset || {}) },
+      style: { setProperty() {}, removeProperty() {} },
+      classList: {
+        add: (...c) => c.forEach((x) => classes.add(x)),
+        remove: (...c) => c.forEach((x) => classes.delete(x)),
+        toggle: (c, force) => (force === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (force ? classes.add(c) : classes.delete(c))),
+        contains: (c) => classes.has(c),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      dispatch: (ev, target) => {
+        for (const fn of listeners.get(ev) || []) {
+          fn({ target: target || el, preventDefault() {} });
+        }
+      },
+      querySelectorAll: extra.querySelectorAll || (() => []),
+      querySelector: extra.querySelector || (() => null),
+      closest(sel) {
+        if (sel === '[data-compact-tab]' && this.dataset.compactTab) return this;
+        if (sel === '.tab-btn' && (this.dataset.tab || this.dataset.compactTab)) return this;
+        if (sel === '[data-lang]' && this.dataset.lang) return this;
+        if (sel === '[data-view-mode]' && this.dataset.viewMode) return this;
+        return null;
+      },
+    };
+    return el;
+  };
+
+  const elements = new Map();
+  const btnLangVi = makeEl('btnLangVi', { dataset: { lang: 'vi' } });
+  const btnLangEn = makeEl('btnLangEn', { dataset: { lang: 'en' } });
+  const btnViewCompact = makeEl('btnViewCompact', { dataset: { viewMode: 'compact' } });
+  const btnViewDetail = makeEl('btnViewDetail', { dataset: { viewMode: 'detail' } });
+  const compactTabOverviewBtn = makeEl('compactTabOverviewBtn', { dataset: { compactTab: 'overview' }, classes: ['tab-btn', 'active'] });
+  const compactTabSkillsBtn = makeEl('compactTabSkillsBtn', { dataset: { compactTab: 'skills' }, classes: ['tab-btn'] });
+  const detailTabStepsBtn = makeEl('detailTabStepsBtn', { dataset: { tab: 'steps' }, classes: ['tab-btn', 'active'] });
+  const detailTabTurnsBtn = makeEl('detailTabTurnsBtn', { dataset: { tab: 'turns' }, classes: ['tab-btn'] });
+  const tabSkillsBtn = makeEl('tabSkillsBtn', { dataset: { tab: 'skills' }, classes: ['tab-btn'] });
+
+  elements.set('langBar', makeEl('langBar', { querySelectorAll: () => [btnLangVi, btnLangEn] }));
+  elements.set('viewModeBar', makeEl('viewModeBar', { querySelectorAll: () => [btnViewCompact, btnViewDetail] }));
+  elements.set('compactTabOverviewBtn', compactTabOverviewBtn);
+  elements.set('compactTabSkillsBtn', compactTabSkillsBtn);
+  elements.set('compactTabsBar', makeEl('compactTabsBar', { querySelectorAll: () => [compactTabOverviewBtn, compactTabSkillsBtn] }));
+  elements.set('compactSkillsPanel', makeEl('compactSkillsPanel', { hidden: true }));
+  elements.set('tabSkillsBtn', tabSkillsBtn);
+  elements.set('tabsBar', makeEl('tabsBar', { querySelectorAll: () => [detailTabStepsBtn, detailTabTurnsBtn, tabSkillsBtn] }));
+
+  const getOrCreateEl = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  };
+
+  const sessionAId = VALID_UUID;
+  const sessionBId = '22222222-3333-4444-8555-666666666666';
+
+  const payloadWithSkillsAndVoice = {
+    ok: true,
+    default_lang: 'vi',
+    session_id: sessionAId,
+    title: 'Voice + Skills Session',
+    title_source: 'api',
+    primary_model: 'gemini-4-neon-high',
+    last_model: 'gemini-4-neon-high',
+    models: [{ model: 'gemini-4-neon-high' }],
+    context_window: 1_000_000,
+    ctx_window_pct: 7.7,
+    perf_warn: 150_000,
+    perf_crit: 300_000,
+    user_turn_count: 2,
+    model_step_count: 4,
+    tool_call_count: 6,
+    error_count: 0,
+    cache_miss_count: 0,
+    tokens_reloaded_by_miss: 0,
+    model_switch_count: 0,
+    cache_miss_events: [],
+    totals: {
+      base_context: 18_400,
+      current_context: 76_600,
+      session_growth: 58_200,
+      cache_hit_pct: 80.5,
+      tokens_saved_by_cache: 120_000,
+    },
+    optimum: { score: 88, state: 'ok', label: 'Tiếp tục', reason: '' },
+    token_trend: { trend_state: 'flat', trend_label: 'Đi ngang', mean_tokens: 40_000 },
+    steps: [
+      { step_index: 1, turn_index: 1, has_usage: true, input_tokens: 20_000, uncached_input_tokens: 20_000, cached_tokens: 0, output_tokens: 500, delta_context: 20_000, cache_hit_rate: 0, model: 'gemini-4-neon-high', tool_details: [] },
+      { step_index: 3, turn_index: 2, has_usage: true, input_tokens: 76_600, uncached_input_tokens: 6_600, cached_tokens: 70_000, output_tokens: 800, delta_context: 56_600, cache_hit_rate: 91.4, model: 'gemini-4-neon-high', tool_details: [] },
+    ],
+    turns: [
+      { turn_index: 1, step_index: 0, step_count: 1, tool_calls: 2, uncached_input_tokens: 20_000, cached_tokens: 0, output_tokens: 500, total_tokens: 20_500, text: 'Kiểm tra <script>alert(1)</script> qua voice', is_voice: true },
+      { turn_index: 2, step_index: 2, step_count: 1, tool_calls: 4, uncached_input_tokens: 6_600, cached_tokens: 70_000, output_tokens: 800, total_tokens: 77_400, text: 'Gõ phím bình thường', is_voice: false },
+    ],
+    tools: [{ name: 'read_file', count: 3 }],
+    skills_count: 3,
+    latest_turn_skills: ['ba-vibe-builder'],
+    skills: [
+      { name: 'ba-vibe-builder', source: 'workspace', count: 1, turns: [2], first_step_index: 3, last_step_index: 3, last_timestamp: 1765611000, in_latest_turn: true },
+      { name: 'doubt-driven-development', source: 'workspace', count: 2, turns: [1], first_step_index: 1, last_step_index: 1, last_timestamp: 1765610500, in_latest_turn: false },
+      { name: '<img src=x onerror=alert(9)>', source: 'global', count: 1, turns: [1], first_step_index: 1, last_step_index: 1, last_timestamp: 1765610400, in_latest_turn: false },
+    ],
+  };
+
+  const payloadEmptySkills = {
+    ...payloadWithSkillsAndVoice,
+    session_id: sessionBId,
+    title: 'Fresh Empty Skills Session',
+    skills_count: 0,
+    latest_turn_skills: [],
+    skills: [],
+  };
+
+  let currentCid = sessionAId;
+  let activePayload = payloadWithSkillsAndVoice;
+  let pollFn = null;
+  const activeTimers = [];
+  const storageMap = new Map();
+  const sandbox = {
+    window: {
+      sidecar: {
+        get conversationId() { return currentCid; },
+        async fetch(url) {
+          if (url.startsWith('/api/session')) {
+            return { ok: true, status: 200, async json() { return activePayload; } };
+          }
+          return { ok: true, status: 200, async json() { return { ok: true }; } };
+        },
+      },
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+    },
+    document: {
+      hidden: false,
+      documentElement: { lang: 'vi', dataset: {}, style: { setProperty() {}, removeProperty() {} }, classList: { add() {}, remove() {}, toggle() {} } },
+      body: { classList: { add() {}, remove() {}, toggle() {} } },
+      getElementById: getOrCreateEl,
+      querySelector: () => makeEl('q'),
+      querySelectorAll: () => [],
+    },
+    location: { search: '' },
+    localStorage: {
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => storageMap.set(k, String(v)),
+      removeItem: (k) => storageMap.delete(k),
+    },
+    navigator: { clipboard: { async writeText() {} } },
+    getComputedStyle: () => ({ getPropertyValue: () => '', backgroundColor: '' }),
+    setInterval: (fn) => { pollFn = fn; return 1; },
+    setTimeout: (fn, ms) => {
+      const id = setTimeout(fn, Math.min(Number(ms) || 0, 5));
+      activeTimers.push(id);
+      return id;
+    },
+    clearTimeout: (id) => clearTimeout(id),
+    URLSearchParams, Date, Math, Number, String, Boolean, Array, Set, Map, Object, JSON,
+  };
+  sandbox.globalThis = sandbox;
+
+  try {
+    vm.runInNewContext(scriptBody, sandbox);
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Default compact tab is overview; tabs show Tổng quan & Skills (3)
+    assert.equal(compactTabOverviewBtn.textContent, 'Tổng quan');
+    assert.equal(compactTabSkillsBtn.textContent, 'Skills (3)');
+    assert.equal(elements.get('compactCols').hidden, false);
+    assert.equal(elements.get('compactSkillsPanel').hidden, true);
+
+    // Voice badge in Compact Top 3 + XSS escaping
+    assert.match(elements.get('compactCols').innerHTML, /voice-pill[^>]*>Voice<\/span>/);
+    assert.doesNotMatch(elements.get('compactCols').innerHTML, /<script\b/i);
+    assert.match(elements.get('compactCols').innerHTML, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+
+    // GC-CS1: Click Skills tab in Compact view -> hides compactCols, shows compactSkillsPanel, keeps compactBar intact
+    elements.get('compactTabsBar').dispatch('click', compactTabSkillsBtn);
+    assert.equal(elements.get('compactCols').hidden, true);
+    assert.equal(elements.get('compactSkillsPanel').hidden, false);
+    assert.equal(compactTabSkillsBtn.classList.contains('active'), true);
+    assert.equal(compactTabOverviewBtn.classList.contains('active'), false);
+    assert.match(elements.get('compactBar').innerHTML, /76\.6K/);
+    assert.match(elements.get('compactSkillsPanel').innerHTML, /ba-vibe-builder/);
+    assert.match(elements.get('compactSkillsPanel').innerHTML, /Lượt này/);
+    assert.match(elements.get('compactSkillsPanel').innerHTML, /Workspace/);
+    assert.match(elements.get('compactSkillsPanel').innerHTML, /Global/);
+    assert.doesNotMatch(elements.get('compactSkillsPanel').innerHTML, /<img\b/i, 'XSS skill name must be escaped');
+
+    // FM-CS-Poll (Edge Case #4): Auto-poll 3s updates data while preserving compact Skills tab & scrollTop
+    elements.get('compactSkillsPanel').scrollTop = 48;
+    activePayload = {
+      ...payloadWithSkillsAndVoice,
+      totals: { ...payloadWithSkillsAndVoice.totals, current_context: 80_100 },
+    };
+    pollFn();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(elements.get('compactSkillsPanel').hidden, false, 'Poll must not reset Compact tab back to overview');
+    assert.equal(elements.get('compactCols').hidden, true);
+    assert.equal(elements.get('compactSkillsPanel').scrollTop, 48, 'Poll must preserve Compact Skills scrollTop');
+    assert.match(elements.get('compactBar').innerHTML, /80\.1K/);
+
+    // Bilingual EN check
+    elements.get('langBar').dispatch('click', btnLangEn);
+    assert.equal(compactTabOverviewBtn.textContent, 'Overview');
+    assert.equal(compactTabSkillsBtn.textContent, 'Skills (3)');
+    assert.match(elements.get('compactSkillsPanel').innerHTML, /This turn/);
+
+    // Voice badge in Detail Turns tab + non-voice turn has no Voice badge
+    elements.get('viewModeBar').dispatch('click', btnViewDetail);
+    elements.get('tabsBar').dispatch('click', detailTabTurnsBtn);
+    const turnsHtml = elements.get('tabPanel').innerHTML;
+    assert.match(turnsHtml, /tag-voice[^>]*>Voice<\/span>/);
+    assert.equal((turnsHtml.match(/tag-voice/g) || []).length, 1, 'Only voice turns get tag-voice');
+    assert.doesNotMatch(turnsHtml, /<script\b/i);
+
+    // GC-CS2: Switching to a fresh session with 0 skills updates badge to "Skills", shows empty state, resets scroll
+    elements.get('viewModeBar').dispatch('click', btnViewCompact);
+    currentCid = sessionBId;
+    activePayload = payloadEmptySkills;
+    pollFn();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(compactTabSkillsBtn.textContent, 'Skills');
+    assert.match(elements.get('compactSkillsPanel').innerHTML, /No custom skills loaded/i);
+    assert.equal(elements.get('compactSkillsPanel').scrollTop, 0);
+  } finally {
+    activeTimers.forEach((id) => clearTimeout(id));
+  }
+});

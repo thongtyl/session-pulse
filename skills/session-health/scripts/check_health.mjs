@@ -34,7 +34,10 @@ async function findTranscript(conversationId, geminiDir) {
   return null;
 }
 
-function getActionRecommendation(perfZone, optState) {
+function getActionRecommendation(perfZone, optState, compactionPending = false) {
+  if (compactionPending && perfZone === 'green') {
+    return 'Đã /compact xong — ngữ cảnh hiện ở mức tạm tính nhẹ (~), tiếp tục làm việc bình thường (số thực sẽ tự khớp ở lượt kế).';
+  }
   if (perfZone === 'red') {
     return 'Ngữ cảnh đã quá tải — nên lưu handoff ngay khi cache còn nóng và mở phiên chat mới để giữ chất lượng cao.';
   }
@@ -102,6 +105,10 @@ export function buildHealthSummary(report, apiTitle = null) {
     models: distinctModels,
     last_step_timestamp: report.last_step_timestamp || 0,
     current_context: totals.current_context || 0,
+    is_estimated_context: Boolean(totals.is_estimated_context || report.compaction_pending),
+    compaction_pending: Boolean(report.compaction_pending),
+    compaction_count: Number(report.compaction_count || 0),
+    last_compaction: report.last_compaction || null,
     context_window: report.context_window || 1_000_000,
     ctx_window_pct: report.ctx_window_pct || 0,
     base_context: totals.base_context || 0,
@@ -128,7 +135,7 @@ export function buildHealthSummary(report, apiTitle = null) {
     latest_turn_skills: latestTurnSkills,
     skills,
     reason: opt.reason || '',
-    recommendation: getActionRecommendation(report.perf_zone, opt.state),
+    recommendation: getActionRecommendation(report.perf_zone, opt.state, Boolean(report.compaction_pending)),
   };
 }
 

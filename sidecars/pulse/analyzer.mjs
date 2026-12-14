@@ -59,10 +59,12 @@ export async function fetchConversationTitle(
     });
     if (!res || !res.ok) return null;
     const json = await res.json();
-    const rawTitle =
-      (typeof json?.annotations?.title === 'string' && collapseWs(json.annotations.title)) ||
-      (typeof json?.state?.summary === 'string' && collapseWs(json.state.summary)) ||
-      '';
+    const isRawVoiceXml = (s) => /^(?:<USER_REQUEST>\s*)?<(?:voice_instructions|talker_agent_context)\b/i.test(s);
+    const apiTitle = typeof json?.annotations?.title === 'string' ? collapseWs(json.annotations.title) : '';
+    const apiSummary = typeof json?.state?.summary === 'string' ? collapseWs(json.state.summary) : '';
+    const safeTitle = isRawVoiceXml(apiTitle) ? '' : apiTitle;
+    const safeSummary = isRawVoiceXml(apiSummary) ? '' : apiSummary;
+    const rawTitle = safeTitle || safeSummary;
     return rawTitle ? truncate(rawTitle, 120) : null;
   } catch {
     return null;
@@ -217,8 +219,61 @@ function extractQuoteFallback(raw) {
   return collapseWs(slice);
 }
 
-function extractUserRequest(content) {
-  if (content === null || content === undefined) return '';
+function hasAudioMedia(media) {
+  if (!Array.isArray(media)) return false;
+  return media.some((m) => m && typeof m === 'object' && /^audio\//i.test(String(m.mime_type || m.mimeType || '').trim()));
+}
+
+function cleanVoiceUtterance(raw) {
+  let s = collapseWs(raw);
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    s = s.slice(1, -1);
+  }
+  return collapseWs(s.replace(/\\"/g, '"'));
+}
+
+function extractVoiceUtterances(talkerBlock) {
+  const lines = String(talkerBlock ?? '').split(/\r?\n/);
+  const utterances = [];
+  let currentRole = null;
+  let currentParts = [];
+
+  const flushUser = () => {
+    if (currentRole !== 'user' || currentParts.length === 0) {
+      currentParts = [];
+      return;
+    }
+    const cleaned = cleanVoiceUtterance(currentParts.join(' '));
+    currentParts = [];
+    if (!cleaned) return;
+    const prev = utterances.length > 0 ? utterances[utterances.length - 1] : '';
+    if (prev && prev.toLowerCase() === cleaned.toLowerCase()) return;
+    utterances.push(cleaned);
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const m = /^(?:\[[^\]]+\]\s*)?(user|talker)\s*:\s*(.*)$/i.exec(trimmed);
+    if (m) {
+      flushUser();
+      currentRole = m[1].toLowerCase();
+      if (currentRole === 'user') {
+        currentParts = [m[2]];
+      }
+    } else if (currentRole === 'user') {
+      currentParts.push(trimmed);
+    }
+  }
+  flushUser();
+  return utterances.join(' · ');
+}
+
+function extractUserTurnInfo(content, media = null) {
+  const audioAttached = hasAudioMedia(media);
+  if (content === null || content === undefined) {
+    return { text: audioAttached ? '[Voice]' : '', is_voice: audioAttached };
+  }
   const raw = typeof content === 'string' ? content : JSON.stringify(content);
   let body = raw;
   const openMatch = /<USER_REQUEST>/i.exec(raw);
@@ -230,12 +285,46 @@ function extractUserRequest(content) {
       body = rest.slice(0, closeIdx);
     }
   }
+
+  const trimmedBody = body.trim();
+  let rem = trimmedBody;
+  let hasVoiceInstructions = false;
+  const leadingViMatch = /^<voice_instructions>[\s\S]*?<\/voice_instructions>\s*/i.exec(rem);
+  if (leadingViMatch) {
+    hasVoiceInstructions = true;
+    rem = rem.slice(leadingViMatch[0].length).trim();
+  }
+
+  const closedTalkerMatch = /^<talker_agent_context>([\s\S]*?)<\/talker_agent_context>(?:\s*<ADDITIONAL_METADATA>[\s\S]*)?$/i.exec(rem);
+  if (closedTalkerMatch) {
+    const spoken = extractVoiceUtterances(closedTalkerMatch[1]);
+    return { text: spoken || '[Voice]', is_voice: true };
+  }
+
+  const unclosedTalkerMatch = /^<talker_agent_context>\s*([\s\S]+)$/i.exec(rem);
+  if (unclosedTalkerMatch && /^(?:\[[^\]]+\]\s*)?(?:user|talker)\s*:/im.test(unclosedTalkerMatch[1])) {
+    const spoken = extractVoiceUtterances(unclosedTalkerMatch[1].replace(/<\/talker_agent_context>[\s\S]*$/i, ''));
+    return { text: spoken || '[Voice]', is_voice: true };
+  }
+
+  if (hasVoiceInstructions) {
+    const plainAfterVi = collapseWs(rem.replace(/<ADDITIONAL_METADATA>[\s\S]*$/i, ''));
+    return { text: plainAfterVi || '[Voice]', is_voice: true };
+  }
+
   const cleaned = collapseWs(body);
+  let finalText = cleaned;
   if (!cleaned || /^@\[Quote\]$/i.test(cleaned)) {
     const quoted = extractQuoteFallback(raw);
-    if (quoted) return quoted;
+    if (quoted) finalText = quoted;
+  } else {
+    finalText = collapseWs(cleaned.replace(/^@\[Quote\]\s*/i, '')) || cleaned;
   }
-  return collapseWs(cleaned.replace(/^@\[Quote\]\s*/i, '')) || cleaned;
+
+  if (audioAttached) {
+    return { text: finalText || '[Voice]', is_voice: true };
+  }
+  return { text: finalText, is_voice: false };
 }
 
 const CUSTOM_SKILL_READ_TOOLS = new Set(['read_file', 'view_file']);
@@ -325,25 +414,96 @@ function computeCurrentContext(contextSteps, peakCtx) {
   const n = contextSteps.length;
   if (n === 0) return 0;
   if (n === 1) return contextSteps[0].input_tokens;
-  const lastIn = contextSteps[n - 1].input_tokens;
+  const lastStep = contextSteps[n - 1];
+  const lastIn = lastStep.input_tokens;
   const prevIn = contextSteps[n - 2].input_tokens;
-  if (lastIn < prevIn * 0.65) return lastIn;
+  if (lastStep.after_compaction || lastIn < prevIn * 0.65) return lastIn;
   return Math.max(lastIn, prevIn) || peakCtx;
 }
 
-function analyzeOptimum(tokenSteps, peakCtx, overallCachePct, userTurns, contextWindow, effectiveWarn, effectiveCrit) {
+function analyzeOptimum(
+  tokenSteps,
+  peakCtx,
+  overallCachePct,
+  userTurns,
+  contextWindow,
+  effectiveWarn,
+  effectiveCrit,
+  compactionInfo = null,
+) {
   const n = tokenSteps.length;
   const stepToks = n > 0 ? tokenSteps.map((s) => s.total_tokens) : [0];
   const contextSteps = tokenSteps.filter((s) => s.input_tokens > 0);
   const baseContext = contextSteps.length > 0 ? contextSteps[0].input_tokens : 0;
-  const cCurr = computeCurrentContext(contextSteps, peakCtx);
-  const sessionGrowth = Math.max(0, cCurr - baseContext);
-
+  const compactionPending = Boolean(compactionInfo?.pending);
   const w = n > 0 ? Math.max(3, Math.round(n / 4)) : 1;
   const totalStepToks = stepToks.reduce((a, b) => a + b, 0);
   const meanTokens = n > 0 ? totalStepToks / n : 0;
   const recentToks = stepToks.slice(-w);
   const marginalTokens = recentToks.reduce((a, b) => a + b, 0) / Math.max(1, recentToks.length);
+
+  if (compactionPending) {
+    const summaryTok = safeNonNegInt(compactionInfo?.summary_output_tokens);
+    const preCompact = safeNonNegInt(compactionInfo?.pre_compact_context);
+    const cCurr = Math.max(0, baseContext + summaryTok);
+    const sessionGrowth = Math.max(0, cCurr - baseContext);
+    const ctxPct = effectiveCrit > 0 ? cCurr / effectiveCrit : 0;
+    const ctxWindowPct = contextWindow > 0 ? Math.round((cCurr / contextWindow) * 1000) / 10 : 0;
+    const perfZone = computePerfZone(cCurr, effectiveWarn, effectiveCrit);
+    const ctxFloor = Math.min(20_000, Math.floor(effectiveCrit * 0.2));
+    const u = clamp((cCurr - ctxFloor) / Math.max(1, effectiveCrit - ctxFloor), 0, 1.2);
+    const pCtx = clamp(u ** 1.7, 0, 1);
+    const pCtxFloor = cCurr >= effectiveCrit ? 0.82 : 0.72 * pCtx;
+    const score = Math.max(0, Math.round(100 * (1 - clamp(pCtxFloor, 0, 1))));
+
+    let state = 'new';
+    let label = 'Nên tạo mới';
+    if (score >= 55) {
+      state = 'ok';
+      label = 'Đã /compact';
+    } else if (score >= 25) {
+      state = 'near';
+      label = 'Sắp tới hạn';
+    }
+
+    let perfAdvice;
+    if (perfZone === 'red') {
+      perfAdvice = `Đã /compact nhưng ngữ cảnh tạm tính vẫn quá tải (~${fmtNum(cCurr)}) — nên lưu Handoff và mở phiên chat mới để tránh suy giảm chất lượng.`;
+    } else if (perfZone === 'yellow') {
+      perfAdvice = `Đã /compact nhưng ngữ cảnh tạm tính vẫn ở mức cao (~${fmtNum(cCurr)}) — theo dõi độ phình hoặc lưu Handoff trước khi nghỉ lâu (số thực khớp ở lượt kế).`;
+    } else {
+      perfAdvice =
+        cCurr > 0
+          ? `Đã /compact xong — ngữ cảnh tạm tính còn ~${fmtNum(cCurr)} (chờ lượt kế để khớp số token thực từ model).`
+          : 'Đã /compact xong — chờ lượt kế để đo chính xác ngữ cảnh từ model.';
+    }
+    const stepRef = Number.isInteger(compactionInfo?.step_index) ? ` ở bước #${compactionInfo.step_index}` : '';
+    const fromTo = preCompact > 0 && cCurr > 0 ? ` (từ ${fmtNum(preCompact)} xuống tạm tính ~${fmtNum(cCurr)})` : '';
+    const reason = `Vừa /compact${stepRef}${fromTo} — sẽ khớp số token thực ngay ở lượt kế tiếp.`;
+
+    return {
+      state,
+      label,
+      score,
+      compaction_pending: true,
+      perf_zone: perfZone,
+      perf_advice: perfAdvice,
+      base_context: baseContext,
+      current_context: cCurr,
+      session_growth: sessionGrowth,
+      context_window: contextWindow,
+      ctx_window_pct: ctxWindowPct,
+      ctx_pct: Math.round(ctxPct * 1000) / 10,
+      marginal_tokens: Math.round(marginalTokens),
+      mean_tokens: Math.round(meanTokens),
+      recent_cache_pct: Math.round(overallCachePct * 10) / 10,
+      delta_uncached: 0,
+      reason,
+    };
+  }
+
+  const cCurr = computeCurrentContext(contextSteps, peakCtx);
+  const sessionGrowth = Math.max(0, cCurr - baseContext);
 
   const ctxPct = effectiveCrit > 0 ? cCurr / effectiveCrit : 0;
   const ctxWindowPct = contextWindow > 0 ? Math.round((cCurr / contextWindow) * 1000) / 10 : 0;
@@ -357,6 +517,7 @@ function analyzeOptimum(tokenSteps, peakCtx, overallCachePct, userTurns, context
       state: 'wait',
       label: 'Mới bắt đầu',
       score: 100,
+      compaction_pending: false,
       perf_zone: perfZone,
       perf_advice: perfAdvice,
       base_context: baseContext,
@@ -458,6 +619,7 @@ function analyzeOptimum(tokenSteps, peakCtx, overallCachePct, userTurns, context
     state,
     label,
     score,
+    compaction_pending: false,
     perf_zone: perfZone,
     perf_advice: perfAdvice,
     base_context: baseContext,
@@ -594,6 +756,9 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
   let prevContextStep = null;
   let modelSwitchCount = 0;
   let tokensReloadedByMiss = 0;
+  let compactionCount = 0;
+  let compactionPending = false;
+  let lastCompaction = null;
 
   const modelsMap = new Map();
   const toolsMap = new Map();
@@ -629,9 +794,10 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
 
     if (statusStr === 'ERROR' || errText) errorCount += 1;
 
+    const isCheckpoint = stepType.toUpperCase() === 'CHECKPOINT';
     const rawModel = String(step.model || '').trim();
-    if (rawModel) lastModel = rawModel;
-    const modelUsed = rawModel || lastModel || 'unknown';
+    if (rawModel && !isCheckpoint) lastModel = rawModel;
+    const modelUsed = (!isCheckpoint && rawModel) || lastModel || 'unknown';
 
     const stepMs = parseIsoMs(step.created_at);
     const tsSec = stepMs !== null ? Math.floor(stepMs / 1000) : 0;
@@ -658,7 +824,8 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
     let preview = '';
     if (stepType === 'USER_INPUT') {
       userTurnCount += 1;
-      const promptText = extractUserRequest(step.content);
+      const turnInfo = extractUserTurnInfo(step.content, step.media);
+      const promptText = turnInfo.text;
       if (promptText) {
         if (!title) title = truncate(promptText, 120);
         lastPrompt = promptText;
@@ -668,6 +835,7 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
         step_index: stepIdx,
         timestamp: tsSec,
         text: truncate(promptText, 200),
+        is_voice: turnInfo.is_voice,
         step_count: 0,
         input_tokens: 0,
         uncached_input_tokens: 0,
@@ -721,8 +889,55 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
     const totalIn = uncachedIn + cachedIn;
     const totalTok = totalIn + outTok;
 
+    if (isCheckpoint) {
+      const isCompletedCheckpoint = statusStr === 'DONE' && !errText;
+      if (isCompletedCheckpoint) {
+        compactionCount += 1;
+        compactionPending = true;
+        const preCompactCtx = prevCtx > 0 ? prevCtx : totalIn;
+        lastCompaction = {
+          step_index: stepIdx,
+          timestamp: tsSec,
+          pre_compact_context: preCompactCtx,
+          summary_output_tokens: outTok,
+        };
+        if (tsSec > lastTokenTs) lastTokenTs = tsSec;
+      }
+      steps.push({
+        step_index: stepIdx,
+        turn_index: userTurnCount,
+        timestamp: tsSec,
+        type: stepType,
+        status: statusStr,
+        model: modelUsed,
+        has_usage: false,
+        input_tokens: 0,
+        uncached_input_tokens: 0,
+        cached_tokens: 0,
+        output_tokens: outTok,
+        total_tokens: 0,
+        delta_context: 0,
+        cache_hit_rate: 0,
+        duration_ms: durationMs,
+        idle_gap_seconds: 0,
+        model_switched: false,
+        prev_model: '',
+        cache_miss: false,
+        cache_miss_cause: '',
+        cache_miss_label: '',
+        cum_tokens: cumTokens,
+        tool_details: toolDetails,
+        preview,
+        error: errText ? truncate(errText, 240) : '',
+      });
+      continue;
+    }
+
     let deltaCtx = 0;
+    let justCompacted = false;
     if (totalIn > 0) {
+      justCompacted = compactionPending;
+      compactionPending = false;
       deltaCtx = prevCtx > 0 ? totalIn - prevCtx : totalIn;
       prevCtx = totalIn;
       if (totalIn > peakCtx) peakCtx = totalIn;
@@ -807,7 +1022,7 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
           if (modelSwitched) {
             cacheMissCause = 'model_switch';
             cacheMissLabel = `Đổi model (${prevModelName} → ${modelUsed})`;
-          } else if (totalIn < prevContextStep.input_tokens * 0.65) {
+          } else if (justCompacted || totalIn < prevContextStep.input_tokens * 0.65) {
             cacheMissCause = 'context_reset';
             cacheMissLabel = 'Sau /compact hoặc cắt ngữ cảnh';
           } else if (idleGapSeconds >= 300) {
@@ -862,6 +1077,7 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
       cache_miss: cacheMiss,
       cache_miss_cause: cacheMissCause,
       cache_miss_label: cacheMissLabel,
+      after_compaction: justCompacted,
       cum_tokens: cumTokens,
       tool_details: toolDetails,
       preview,
@@ -925,6 +1141,7 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
     contextWindow,
     effectivePerfWarn,
     effectivePerfCrit,
+    compactionPending ? { pending: true, ...(lastCompaction || {}) } : null,
   );
   const tokenTrend = analyzeTokenTrend(tokenSteps);
 
@@ -943,6 +1160,9 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
     config_perf_warn: cfg.perfWarn,
     config_perf_crit: cfg.perfCrit,
     perf_zone: optimum.perf_zone,
+    compaction_pending: compactionPending,
+    compaction_count: compactionCount,
+    last_compaction: lastCompaction,
     first_timestamp: firstTs,
     last_timestamp: lastTs,
     last_step_timestamp: lastTokenTs || lastTs,
@@ -970,6 +1190,7 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
       model_switch_count: modelSwitchCount,
       base_context: optimum.base_context,
       current_context: optimum.current_context,
+      is_estimated_context: compactionPending,
       session_growth: optimum.session_growth,
       peak_context: peakCtx,
       context_window: contextWindow,

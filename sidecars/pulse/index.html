@@ -514,6 +514,30 @@
       border-color: transparent;
       font-weight: 600;
     }
+    .tag.tag-voice {
+      color: var(--accent);
+      background: var(--accent-soft);
+      border-color: transparent;
+      font-weight: 600;
+    }
+    .voice-pill {
+      display: inline-block;
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 0 5px;
+      border-radius: 4px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      margin-right: 4px;
+      vertical-align: middle;
+    }
+    .turn-head-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
     .skills-summary {
       font-size: 12.5px;
       color: var(--dim);
@@ -899,6 +923,19 @@
       opacity: 0.8;
       pointer-events: none;
     }
+    .compact-tabs {
+      margin-bottom: 8px;
+      padding-bottom: 5px;
+      gap: 5px;
+    }
+    .compact-tabs .tab-btn {
+      padding: 3px 9px;
+      font-size: 12px;
+    }
+    .compact-skills-panel {
+      max-height: 240px;
+      margin-bottom: 10px;
+    }
     .compact-cols {
       display: flex;
       flex-direction: column;
@@ -1179,7 +1216,12 @@
         <div id="compactHeader" class="session-sub" style="margin-bottom:4px"></div>
         <div id="compactMetaBar" class="compact-meta-bar"></div>
         <div id="compactBar" class="ctx-bar-wrap"></div>
-        <div id="compactCols" class="compact-cols"></div>
+        <div id="compactTabsBar" class="tabs compact-tabs" role="tablist">
+          <button type="button" id="compactTabOverviewBtn" class="tab-btn active" data-compact-tab="overview" role="tab" aria-selected="true" aria-controls="compactCols">Tổng quan</button>
+          <button type="button" id="compactTabSkillsBtn" class="tab-btn" data-compact-tab="skills" role="tab" aria-selected="false" aria-controls="compactSkillsPanel">Skills</button>
+        </div>
+        <div id="compactCols" class="compact-cols" role="tabpanel"></div>
+        <div id="compactSkillsPanel" class="list-wrap compact-skills-panel" role="tabpanel" hidden></div>
         <div id="compactIdleHint" class="idle-hint" hidden></div>
         <div class="compact-footer">
           <button id="btnCopyHandoffCompact" type="button" class="primary copy-btn" title="Sao chép prompt handoff để lưu trạng thái phiên">
@@ -1372,7 +1414,11 @@
       const compactHeader = document.getElementById('compactHeader');
       const compactMetaBar = document.getElementById('compactMetaBar');
       const compactBar = document.getElementById('compactBar');
+      const compactTabsBar = document.getElementById('compactTabsBar');
+      const compactTabOverviewBtn = document.getElementById('compactTabOverviewBtn');
+      const compactTabSkillsBtn = document.getElementById('compactTabSkillsBtn');
       const compactCols = document.getElementById('compactCols');
+      const compactSkillsPanel = document.getElementById('compactSkillsPanel');
       const compactIdleHint = document.getElementById('compactIdleHint');
       const compactFooterHint = document.getElementById('compactFooterHint');
       const btnCopyHandoffCompact = document.getElementById('btnCopyHandoffCompact');
@@ -1427,6 +1473,7 @@
       let lastSig = '';
       let currentData = null;
       let activeTab = 'steps';
+      let compactTab = 'overview';
       let highlightedStepIdx = null;
       let copyResetTimer = null;
       let refreshResetTimer = null;
@@ -1655,6 +1702,7 @@
         if (btnCopyHandoff) btnCopyHandoff.title = copyTip;
         if (btnCopyHandoffCompact) btnCopyHandoffCompact.title = copyTip;
         if (btnGoDetail) btnGoDetail.textContent = isEn ? 'Detail →' : 'Chi tiết →';
+        if (compactTabOverviewBtn) compactTabOverviewBtn.textContent = isEn ? 'Overview' : 'Tổng quan';
         setTxt('accSettingsSummary', isEn ? 'Display & Theme Settings' : 'Cài đặt hiển thị & Giao diện');
         setTxt('lblLangHeading', isEn ? 'Display Language' : 'Ngôn ngữ hiển thị');
         setTxt('lblHandoffHeading', isEn ? 'Handoff Prompt' : 'Handoff Prompt');
@@ -2090,6 +2138,7 @@
         const effCrit = customThresholds ? Math.min(Math.max(effWarn, customThresholds.perfCrit), capMax) : backendCrit;
         const isCustom = Boolean(customThresholds && (effWarn !== backendWarn || effCrit !== backendCrit));
 
+        const isPendingCompact = Boolean(data.compaction_pending || t.is_estimated_context);
         let zone = 'green';
         if (curr >= effCrit) zone = 'red';
         else if (curr >= effWarn) zone = 'yellow';
@@ -2098,30 +2147,42 @@
         const zoneMeta = isEn
           ? {
               green: {
-                label: 'Healthy context',
-                advice: 'Context is light — continue working comfortably.',
+                label: isPendingCompact ? 'Compacted · Pending' : 'Healthy context',
+                advice: isPendingCompact
+                  ? 'Compaction complete — showing estimated post-compact context (~); exact usage will sync on your next prompt.'
+                  : 'Context is light — continue working comfortably.',
               },
               yellow: {
                 label: 'High context',
-                advice: 'Context is growing high — consider /compact or saving a Handoff while cache is still warm before a long break.',
+                advice: isPendingCompact
+                  ? 'Post-/compact estimated context (~) is still high — monitor growth or save a Handoff before a long break (syncs exact usage next turn).'
+                  : 'Context is growing high — consider /compact or saving a Handoff while cache is still warm before a long break.',
               },
               red: {
                 label: 'Overloaded context',
-                advice: 'Context is overloaded — save a Handoff while cache is still warm and start a fresh chat to avoid quality degradation.',
+                advice: isPendingCompact
+                  ? 'Post-/compact estimated context (~) is still overloaded — save a Handoff and start a fresh chat to avoid quality degradation.'
+                  : 'Context is overloaded — save a Handoff while cache is still warm and start a fresh chat to avoid quality degradation.',
               },
             }
           : {
               green: {
-                label: 'Ngữ cảnh nhẹ',
-                advice: 'Ngữ cảnh đang nhẹ — tiếp tục làm việc thoải mái.',
+                label: isPendingCompact ? 'Đã /compact · Chờ lượt kế' : 'Ngữ cảnh nhẹ',
+                advice: isPendingCompact
+                  ? 'Đã /compact xong — đang hiển thị ngữ cảnh tạm tính (~); số thực sẽ tự khớp ngay ở lượt kế tiếp.'
+                  : 'Ngữ cảnh đang nhẹ — tiếp tục làm việc thoải mái.',
               },
               yellow: {
                 label: 'Ngữ cảnh cao',
-                advice: 'Ngữ cảnh đang ở mức cao — theo dõi độ phình và cân nhắc /compact hoặc lưu Handoff trước khi nghỉ lâu (lúc cache còn nóng).',
+                advice: isPendingCompact
+                  ? 'Đã /compact nhưng ngữ cảnh tạm tính (~) vẫn ở mức cao — theo dõi độ phình hoặc lưu Handoff trước khi nghỉ lâu (số thực khớp ở lượt kế).'
+                  : 'Ngữ cảnh đang ở mức cao — theo dõi độ phình và cân nhắc /compact hoặc lưu Handoff trước khi nghỉ lâu (lúc cache còn nóng).',
               },
               red: {
                 label: 'Ngữ cảnh quá tải',
-                advice: 'Ngữ cảnh đã quá tải — nên lưu Handoff ngay khi cache còn nóng và mở phiên chat mới để tránh suy giảm chất lượng.',
+                advice: isPendingCompact
+                  ? 'Đã /compact nhưng ngữ cảnh tạm tính (~) vẫn quá tải — nên lưu Handoff và mở phiên chat mới để tránh suy giảm chất lượng.'
+                  : 'Ngữ cảnh đã quá tải — nên lưu Handoff ngay khi cache còn nóng và mở phiên chat mới để tránh suy giảm chất lượng.',
               },
             };
 
@@ -2132,6 +2193,7 @@
           effWarn,
           effCrit,
           isCustom,
+          isPendingCompact,
         };
       }
 
@@ -2245,8 +2307,10 @@
         const growthPct = Math.min(100 - basePct, (growthSeg / win) * 100);
         const freePct = Math.max(0, 100 - basePct - growthPct);
 
+        const isPendingCompact = Boolean(data?.compaction_pending || t.is_estimated_context);
+        const estPrefix = isPendingCompact ? '~' : '';
         const usedPct = Math.max(0, Number(data?.ctx_window_pct) || (curr / win) * 100);
-        const usedPctLabel = fmtPctUsed(usedPct);
+        const usedPctLabel = `${estPrefix}${fmtPctUsed(usedPct)}`;
         const cacheHitPct = Math.max(0, Number(t.cache_hit_pct) || 0);
         const hasCacheUsage = cacheHitPct > 0 || (Number(t.tokens_saved_by_cache) || 0) > 0 || curr > 0;
         const optScore = Math.max(0, Math.min(100, Math.round(Number(opt.score ?? 100) || 0)));
@@ -2269,7 +2333,18 @@
               ? (isEn ? `Original Base Step 1 ${fmtTok(baseRaw)} → after /compact ${fmtTok(baseSeg)}` : `Nền Step 1 gốc ${fmtTok(baseRaw)} → sau /compact còn ${fmtTok(baseSeg)}`)
               : '',
           },
-          { label: isEn ? 'Growth' : 'Phát sinh', value: growthSeg > 0 ? `+${fmtTok(growthSeg)}` : '0', pctText: pctOfWin(growthSeg, win), swatch: 'var(--tok-new)', warn: false, title: '' },
+          {
+            label: isPendingCompact
+              ? (isEn ? 'Summary (~est.)' : 'Tóm tắt (~tạm tính)')
+              : (isEn ? 'Growth' : 'Phát sinh'),
+            value: growthSeg > 0 ? `+${fmtTok(growthSeg)}` : '0',
+            pctText: pctOfWin(growthSeg, win),
+            swatch: 'var(--tok-new)',
+            warn: false,
+            title: isPendingCompact
+              ? (isEn ? 'Estimated post-/compact summary tokens; exact context syncs on your next turn' : 'Ước lượng phần tóm tắt sau /compact; sẽ khớp số thực ở lượt kế tiếp')
+              : '',
+          },
           { label: isEn ? 'Free' : 'Còn trống', value: fmtTok(freeTok), pctText: pctOfWin(freeTok, win), swatch: 'var(--border)', warn: false, title: '' },
         ];
         if (missCount > 0) {
@@ -2317,6 +2392,7 @@
               context_delta: contextDelta,
               cum_tokens: Number(tr.total_tokens) || 0,
               text: String(tr.text || '—'),
+              is_voice: Boolean(tr.is_voice),
             };
           })
           .filter((tr) => tr.context_delta > 0)
@@ -2329,6 +2405,7 @@
 
         return {
           usedPctLabel,
+          isPendingCompact,
           curr,
           win,
           cacheHitPct,
@@ -2393,8 +2470,10 @@
         const opt = data.optimum || {};
         const zoneInfo = getEffectiveZoneState(data);
         const optTone = optStateTone(opt.state);
+        const isPendingCompact = Boolean(data.compaction_pending || t.is_estimated_context);
+        const estPrefix = isPendingCompact ? '~' : '';
         const pct = Math.max(0, Number(data.ctx_window_pct) || 0);
-        const pctLabel = fmtPctUsed(pct);
+        const pctLabel = `${estPrefix}${fmtPctUsed(pct)}`;
         const r = 34;
         const circ = 2 * Math.PI * r;
         const clampedPct = Math.min(100, pct);
@@ -2423,19 +2502,25 @@
         `;
 
         const optTitle = zoneInfo.isCustom ? (isEn ? 'Calculated from config.json thresholds' : 'Tính theo ngưỡng config.json') : '';
+        const estTitle = isPendingCompact
+          ? (isEn ? 'Estimated post-/compact context (Base Step 1 + summary); syncs exact usage on next turn' : 'Ngữ cảnh tạm tính sau /compact (Nền Step 1 + bản tóm tắt); sẽ khớp số thực ở lượt kế tiếp')
+          : '';
         statusHeroInfo.innerHTML = `
           <div class="hero-badges">
             <span class="pill ${esc(zoneInfo.zone)}">${esc(zoneInfo.label)}</span>
             <span id="idleBadge" class="pill" hidden></span>
-            <span class="pill ${esc(optTone)}" title="${esc(optTitle)}">${isEn ? 'Health:' : 'Sức khỏe:'} ${esc(opt.score ?? 100)}/100${!isEn && opt.label ? ` · ${esc(opt.label)}` : ''}</span>
+            <span class="pill ${esc(optTone)}" title="${esc(optTitle)}">${isEn ? 'Health:' : 'Sức khỏe:'} ${esc(opt.score ?? 100)}/100${!isEn && opt.label ? ` · ${esc(opt.label)}` : (isEn && isPendingCompact && opt.state === 'ok' ? ' · Compacted' : '')}</span>
           </div>
-          <div class="ctx-headline">${esc(fmtTok(t.current_context))} / ${esc(fmtTok(data.context_window))}</div>
+          <div class="ctx-headline" title="${esc(estTitle)}">${esc(`${estPrefix}${fmtTok(t.current_context)}`)} / ${esc(fmtTok(data.context_window))}</div>
           <div class="ctx-split">
             <span>${isEn ? 'Base Context (Step 1):' : 'Nền mặc định (Step 1):'} <strong>${esc(fmtTok(t.base_context))}</strong></span>
-            <span>${isEn ? 'Growth:' : 'Phát sinh:'} <strong>${esc((Number(t.session_growth) || 0) >= 0 ? `+${fmtTok(t.session_growth)}` : fmtTok(t.session_growth))}</strong></span>
+            <span>${isPendingCompact ? (isEn ? 'Summary (~est.):' : 'Tóm tắt (~tạm tính):') : (isEn ? 'Growth:' : 'Phát sinh:')} <strong>${esc((Number(t.session_growth) || 0) >= 0 ? `+${fmtTok(t.session_growth)}` : fmtTok(t.session_growth))}</strong></span>
           </div>
         `;
 
+        const compactEstChipHtml = isPendingCompact
+          ? `<span class="diag-chip accent" title="${esc(estTitle)}">${isEn ? 'Post-/compact estimate (syncs next turn)' : 'Tạm tính sau /compact (khớp ở lượt kế)'}</span>`
+          : '';
         const customTagHtml = zoneInfo.isCustom ? `<span class="diag-chip accent">${isEn ? 'Custom thresholds' : 'Ngưỡng tùy chỉnh'}</span>` : '';
         const missCount = Number(data.cache_miss_count) || 0;
         const missReloaded = Number(data.tokens_reloaded_by_miss) || 0;
@@ -2475,6 +2560,7 @@
               <span class="diag-chip red"><i class="dot red"></i>${isEn ? 'Overload ≥' : 'Quá tải ≥'} ${esc(fmtTok(zoneInfo.effCrit))}</span>
               ${missChipHtml}
               ${switchChipHtml}
+              ${compactEstChipHtml}
               ${customTagHtml}
             </div>
             ${reasonHtml}
@@ -2483,7 +2569,105 @@
         `;
       }
 
-      function renderCompactView(data) {
+      function buildSkillsPanelHtml(data, isEn) {
+        const skillsArr = Array.isArray(data?.skills)
+          ? data.skills.filter((s) => s && typeof s === 'object')
+          : [];
+        if (skillsArr.length === 0) {
+          return {
+            count: 0,
+            html: `<div class="preview-txt">${isEn ? 'No custom skills loaded in this session yet.' : 'Chưa có custom skill nào được nạp trong phiên này.'}</div>`,
+          };
+        }
+        const latestTurn = Number(data?.user_turn_count) || 0;
+        const latestLoaded = skillsArr.filter((s) => Boolean(s.in_latest_turn));
+        const nameFreq = new Map();
+        for (const s of latestLoaded) {
+          const k = String(s.name || '').toLowerCase();
+          nameFreq.set(k, (nameFreq.get(k) || 0) + 1);
+        }
+        const latestNames = latestLoaded
+          .map((s) => {
+            const k = String(s.name || '').toLowerCase();
+            const srcLbl = s.source === 'global' ? 'Global' : 'Workspace';
+            return (nameFreq.get(k) || 0) > 1 ? `${s.name} (${srcLbl})` : s.name;
+          })
+          .join(', ');
+        let summaryTxt;
+        if (latestLoaded.length > 0) {
+          summaryTxt = isEn
+            ? `Latest turn (${latestTurn > 0 ? `#${latestTurn}` : '—'}): ${latestNames}`
+            : `Lượt mới nhất (${latestTurn > 0 ? `#${latestTurn}` : '—'}): ${latestNames}`;
+        } else if (latestTurn === 0) {
+          summaryTxt = isEn
+            ? 'Custom skills loaded before Turn #1.'
+            : 'Các custom skill được nạp trước lượt hỏi #1.';
+        } else {
+          summaryTxt = isEn
+            ? `Latest turn (#${latestTurn}) loaded no new skills — earlier session skills shown below.`
+            : `Lượt mới nhất (#${latestTurn}) không nạp thêm skill mới — bên dưới là các skill đã nạp từ lượt trước.`;
+        }
+        const summaryHtml = `<div class="skills-summary">${esc(summaryTxt)}</div>`;
+        const cardsHtml = skillsArr.map((sk) => {
+          const srcLabel = sk.source === 'global' ? 'Global' : 'Workspace';
+          const latestBadge = sk.in_latest_turn
+            ? `<span class="tag tag-skill-latest">${isEn ? 'This turn' : 'Lượt này'}</span>`
+            : '';
+          const turnsList = Array.isArray(sk.turns) && sk.turns.length > 0
+            ? `${isEn ? (sk.turns.length > 1 ? 'Turns' : 'Turn') : 'Lượt'} ${sk.turns.map((t) => `#${t}`).join(', ')}`
+            : (isEn ? 'Pre-turn' : 'Trước lượt #1');
+          const stepText = `${isEn ? 'Step' : 'Bước'} #${sk.last_step_index ?? 0}`;
+          const countText = `×${Number(sk.count) || 1}`;
+          const timeHtml = Number(sk.last_timestamp) > 0 ? `<span>${esc(fmtTime(sk.last_timestamp))}</span>` : '';
+          return `
+            <div class="item-card">
+              <div class="item-head">
+                <span class="mono skill-name">${esc(sk.name)}</span>
+                <div class="skill-badges">
+                  ${latestBadge}
+                  <span class="tag">${esc(srcLabel)}</span>
+                </div>
+              </div>
+              <div class="item-meta">
+                <span>${esc(turnsList)}</span>
+                <span>${esc(stepText)}</span>
+                <span class="mono">${esc(countText)}</span>
+                ${timeHtml}
+              </div>
+            </div>
+          `;
+        }).join('');
+        return { count: skillsArr.length, html: summaryHtml + cardsHtml };
+      }
+
+      function syncCompactTabUi(data, preserveScroll = true) {
+        const isEn = typeof uiLang === 'string' && uiLang === 'en';
+        const skillsView = buildSkillsPanelHtml(data, isEn);
+        if (compactTabOverviewBtn) {
+          compactTabOverviewBtn.textContent = isEn ? 'Overview' : 'Tổng quan';
+        }
+        if (compactTabSkillsBtn) {
+          compactTabSkillsBtn.textContent = skillsView.count > 0 ? `Skills (${skillsView.count})` : 'Skills';
+        }
+        if (compactTabsBar) {
+          for (const btn of compactTabsBar.querySelectorAll('[data-compact-tab]')) {
+            const active = btn.dataset.compactTab === compactTab;
+            btn.classList.toggle('active', active);
+            btn.setAttribute('aria-selected', active ? 'true' : 'false');
+          }
+        }
+        if (compactSkillsPanel) {
+          const prevScroll = preserveScroll ? compactSkillsPanel.scrollTop : 0;
+          compactSkillsPanel.innerHTML = skillsView.html;
+          compactSkillsPanel.hidden = compactTab !== 'skills';
+          compactSkillsPanel.scrollTop = prevScroll;
+        }
+        if (compactCols) {
+          compactCols.hidden = Boolean(compactSkillsPanel) && compactTab === 'skills';
+        }
+      }
+
+      function renderCompactView(data, preserveScroll = true) {
         const t = data.totals || {};
         const opt = data.optimum || {};
         const zoneInfo = getEffectiveZoneState(data);
@@ -2513,9 +2697,13 @@
         const thresholdTip = `${isEn ? 'Warn' : 'Cảnh báo'} ${fmtTok(zoneInfo.effWarn)} · ${isEn ? 'Overload' : 'Quá tải'} ${fmtTok(zoneInfo.effCrit)}`;
         const statsTip = [cacheSub, !isEn ? (opt.label || '') : '', healthTip, thresholdTip].filter(Boolean).join(' · ');
 
+        const compactEstPrefix = m.isPendingCompact ? '~' : '';
+        const compactEstTitle = m.isPendingCompact
+          ? (isEn ? 'Estimated post-/compact context; syncs exact usage on next turn' : 'Ngữ cảnh tạm tính sau /compact; sẽ khớp số thực ở lượt kế')
+          : '';
         compactBar.innerHTML = `
           <div class="ctx-bar-head">
-            <span class="mono"><strong>${esc(fmtTok(m.curr))}</strong> / ${esc(fmtTok(m.win))} (${esc(m.usedPctLabel)})</span>
+            <span class="mono" title="${esc(compactEstTitle)}"><strong>${esc(`${compactEstPrefix}${fmtTok(m.curr)}`)}</strong> / ${esc(fmtTok(m.win))} (${esc(m.usedPctLabel)})</span>
             <span class="ctx-bar-stats" title="${esc(statsTip)}">Cache ${esc(m.hasCacheUsage ? `${m.cacheHitPct}%` : '—')} · ${isEn ? 'Health' : 'Khỏe'} ${esc(m.optScore)}/100</span>
           </div>
           <div class="ctx-bar-track" role="img" aria-label="${isEn ? 'Context usage' : 'Thanh ngữ cảnh'} ${esc(m.usedPctLabel)}" title="${esc(thresholdTip)}">
@@ -2538,14 +2726,18 @@
           ? m.topTurns.map((tr) => {
               const stepInfo = tr.step_count > 1 ? ` (${tr.step_count} ${isEn ? 'steps' : 'bước'})` : '';
               const deltaTxt = tr.context_delta > 0 ? `+${fmtTok(tr.context_delta)}` : '0';
-              const tip = (isEn
+              const voicePrefix = tr.is_voice ? '<span class="voice-pill">Voice</span>' : '';
+              const displayTurnText = tr.is_voice && tr.text === '[Voice]' ? '' : tr.text;
+              const voiceTipPrefix = tr.is_voice ? '[Voice] ' : '';
+              const tipSuffix = displayTurnText ? ` — ${displayTurnText}` : '';
+              const tip = voiceTipPrefix + (isEn
                 ? `Turn #${tr.turn_index}${stepInfo}: +${fmtTok(tr.context_delta)} context growth`
                 : `Lượt #${tr.turn_index}${stepInfo}: tăng +${fmtTok(tr.context_delta)} vào ngữ cảnh`) +
                 (tr.cum_tokens > 0 ? ` · ${isEn ? 'Cumulative' : 'Lũy kế xử lý'} ${fmtTok(tr.cum_tokens)} tok` : '') +
-                ` — ${tr.text}`;
+                tipSuffix;
               return `
                 <div class="top-turn-row" title="${esc(tip)}">
-                  <span class="text-ellipsis"><strong class="mono">#${esc(tr.turn_index)}</strong> ${esc(tr.text)}</span>
+                  <span class="text-ellipsis"><strong class="mono">#${esc(tr.turn_index)}</strong> ${voicePrefix}${esc(displayTurnText)}</span>
                   <span class="mono" style="flex-shrink:0">${esc(deltaTxt)}</span>
                 </div>
               `;
@@ -2568,6 +2760,7 @@
         compactFooterHint.className = `compact-footer-hint ${zoneInfo.zone === 'green' ? '' : esc(zoneInfo.zone)}`.trim();
         compactFooterHint.textContent = m.shortHint;
         compactFooterHint.title = zoneInfo.advice || '';
+        syncCompactTabUi(data, preserveScroll);
       }
 
       function renderChart(data) {
@@ -2745,7 +2938,10 @@
           tabPanel.innerHTML = turns.map((tr) => `
             <div class="item-card">
               <div class="item-head">
-                <span class="mono">${isEn ? 'Turn' : 'Lượt'} #${esc(tr.turn_index)} (${isEn ? 'Step' : 'Bước'} #${esc(tr.step_index)})</span>
+                <span class="turn-head-left">
+                  <span class="mono">${isEn ? 'Turn' : 'Lượt'} #${esc(tr.turn_index)} (${isEn ? 'Step' : 'Bước'} #${esc(tr.step_index)})</span>
+                  ${tr.is_voice ? '<span class="tag tag-voice">Voice</span>' : ''}
+                </span>
                 <span class="mono">${esc(fmtTok(tr.total_tokens))} tok</span>
               </div>
               <div class="item-meta">
@@ -2763,70 +2959,7 @@
         }
 
         if (activeTab === 'skills') {
-          if (skillsArr.length === 0) {
-            tabPanel.innerHTML = `<div class="preview-txt">${isEn ? 'No custom skills loaded in this session yet.' : 'Chưa có custom skill nào được nạp trong phiên này.'}</div>`;
-            tabPanel.scrollTop = prevScroll;
-            return;
-          }
-          const latestTurn = Number(data.user_turn_count) || 0;
-          const latestLoaded = skillsArr.filter((s) => Boolean(s.in_latest_turn));
-          const nameFreq = new Map();
-          for (const s of latestLoaded) {
-            const k = String(s.name || '').toLowerCase();
-            nameFreq.set(k, (nameFreq.get(k) || 0) + 1);
-          }
-          const latestNames = latestLoaded
-            .map((s) => {
-              const k = String(s.name || '').toLowerCase();
-              const srcLbl = s.source === 'global' ? 'Global' : 'Workspace';
-              return (nameFreq.get(k) || 0) > 1 ? `${s.name} (${srcLbl})` : s.name;
-            })
-            .join(', ');
-          let summaryTxt;
-          if (latestLoaded.length > 0) {
-            summaryTxt = isEn
-              ? `Latest turn (${latestTurn > 0 ? `#${latestTurn}` : '—'}): ${latestNames}`
-              : `Lượt mới nhất (${latestTurn > 0 ? `#${latestTurn}` : '—'}): ${latestNames}`;
-          } else if (latestTurn === 0) {
-            summaryTxt = isEn
-              ? 'Custom skills loaded before Turn #1.'
-              : 'Các custom skill được nạp trước lượt hỏi #1.';
-          } else {
-            summaryTxt = isEn
-              ? `Latest turn (#${latestTurn}) loaded no new skills — earlier session skills shown below.`
-              : `Lượt mới nhất (#${latestTurn}) không nạp thêm skill mới — bên dưới là các skill đã nạp từ lượt trước.`;
-          }
-          const summaryHtml = `<div class="skills-summary">${esc(summaryTxt)}</div>`;
-          const cardsHtml = skillsArr.map((sk) => {
-            const srcLabel = sk.source === 'global' ? 'Global' : 'Workspace';
-            const latestBadge = sk.in_latest_turn
-              ? `<span class="tag tag-skill-latest">${isEn ? 'This turn' : 'Lượt này'}</span>`
-              : '';
-            const turnsList = Array.isArray(sk.turns) && sk.turns.length > 0
-              ? `${isEn ? (sk.turns.length > 1 ? 'Turns' : 'Turn') : 'Lượt'} ${sk.turns.map((t) => `#${t}`).join(', ')}`
-              : (isEn ? 'Pre-turn' : 'Trước lượt #1');
-            const stepText = `${isEn ? 'Step' : 'Bước'} #${sk.last_step_index ?? 0}`;
-            const countText = `×${Number(sk.count) || 1}`;
-            const timeHtml = Number(sk.last_timestamp) > 0 ? `<span>${esc(fmtTime(sk.last_timestamp))}</span>` : '';
-            return `
-              <div class="item-card">
-                <div class="item-head">
-                  <span class="mono skill-name">${esc(sk.name)}</span>
-                  <div class="skill-badges">
-                    ${latestBadge}
-                    <span class="tag">${esc(srcLabel)}</span>
-                  </div>
-                </div>
-                <div class="item-meta">
-                  <span>${esc(turnsList)}</span>
-                  <span>${esc(stepText)}</span>
-                  <span class="mono">${esc(countText)}</span>
-                  ${timeHtml}
-                </div>
-              </div>
-            `;
-          }).join('');
-          tabPanel.innerHTML = summaryHtml + cardsHtml;
+          tabPanel.innerHTML = buildSkillsPanelHtml(data, isEn).html;
           tabPanel.scrollTop = prevScroll;
           return;
         }
@@ -2921,7 +3054,7 @@
 
         applyViewMode();
         renderStatusCard(data);
-        renderCompactView(data);
+        renderCompactView(data, !isNewSession);
         updateIdleIndicator();
         renderChart(data);
         renderTabContent(data, !isNewSession);
@@ -2987,6 +3120,17 @@
         activeTab = btn.dataset.tab;
         renderTabContent(currentData, !changed);
       });
+
+      if (compactTabsBar) {
+        compactTabsBar.addEventListener('click', (ev) => {
+          const btn = ev.target && ev.target.closest ? ev.target.closest('[data-compact-tab]') : null;
+          if (!btn || !currentData) return;
+          const nextTab = btn.dataset.compactTab === 'skills' ? 'skills' : 'overview';
+          if (compactTab === nextTab) return;
+          compactTab = nextTab;
+          syncCompactTabUi(currentData, false);
+        });
+      }
 
       function flushPendingHandoffSave() {
         if (handoffSaveTimer) {
