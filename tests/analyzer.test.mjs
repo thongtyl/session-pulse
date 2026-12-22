@@ -9,10 +9,15 @@ import {
   analyzeTranscriptFile,
   analyzeTranscriptText,
   clampHistoryLimit,
+  collectSubagentTree,
+  computeEffectiveRunState,
   detectCustomSkillCall,
+  fetchChildConversations,
+  fetchConversationMeta,
   fetchConversationTitle,
   isValidConversationId,
   loadConfig,
+  normalizeRunState,
   scanRecentSessions,
   summarizeSessionHistory,
 } from '../sidecars/pulse/analyzer.mjs';
@@ -834,7 +839,7 @@ test('Phase 3C UX Polish: neutral copywriting, WCAG AA contrast/typography, in-b
   // Fallback short ID display + main.mjs GetConversation wiring
   assert.match(html, /title_source\s*!==\s*['"]api['"]/);
   const mainJs = readFileSync(new URL('../sidecars/pulse/main.mjs', import.meta.url), 'utf8');
-  assert.match(mainJs, /fetchConversationTitle/);
+  assert.match(mainJs, /fetchConversation(?:Title|Meta)/);
   assert.match(mainJs, /title_source/);
 });
 
@@ -5132,4 +5137,818 @@ test('Slice 1 audit regressions: post-compact runway ignores reset delta, PLANNE
     formatCompactionSummary({ pre_context: 165_000, post_context: null, saved_pct: null, pending: false }, true),
     '165.0K → — (superseded)',
   );
+});
+
+test('GC-L1 & GC-L2 & FM-L1/L2: normalizeRunState, fetchConversationMeta, and fetchChildConversations enforce loopback & empty proto handling', async () => {
+  assert.equal(normalizeRunState('RUN_STATE_RUNNING'), 'running');
+  assert.equal(normalizeRunState('RUN_STATE_IDLE'), 'idle');
+  assert.equal(normalizeRunState('RUN_STATE_CANCELLING'), 'cancelling');
+  assert.equal(normalizeRunState('RUN_STATE_UNSPECIFIED'), 'unknown');
+  assert.equal(normalizeRunState('UNKNOWN_ENUM'), 'unknown');
+  assert.equal(normalizeRunState(null), 'unknown');
+  assert.equal(normalizeRunState(undefined), 'unknown');
+
+  const env = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41234', ANTIGRAVITY_CSRF_TOKEN: 'csrf-tok' };
+  const childId = '22222222-3333-4444-8555-666666666666';
+  const parentId = '33333333-4444-4555-8666-777777777777';
+
+  // fetchConversationMeta returns full metadata + guards raw voice XML
+  const seenCalls = [];
+  const meta = await fetchConversationMeta(VALID_UUID, {
+    env,
+    fetchImpl: async (url, opts) => {
+      seenCalls.push({ url, opts });
+      return {
+        ok: true,
+        async json() {
+          return {
+            id: VALID_UUID,
+            metadata: {
+              createTime: '2026-12-22T13:11:07Z',
+              parentConversationId: parentId,
+              rootConversationId: parentId,
+            },
+            annotations: { title: '<voice_instructions>secret</voice_instructions>' },
+            state: {
+              summary: 'Fallback summary title',
+              runState: 'RUN_STATE_RUNNING',
+              updateTime: '2026-12-22T13:29:33Z',
+            },
+          };
+        },
+      };
+    },
+  });
+  assert.equal(seenCalls.length, 1);
+  assert.equal(seenCalls[0].url, 'http://127.0.0.1:41234/product.v1.ConversationService/GetConversation');
+  assert.equal(seenCalls[0].opts.redirect, 'error');
+  assert.equal(seenCalls[0].opts.headers['x-antigravity-csrf-token'], 'csrf-tok');
+  assert.deepEqual(meta, {
+    id: VALID_UUID,
+    title: 'Fallback summary title',
+    run_state: 'running',
+    raw_run_state: 'RUN_STATE_RUNNING',
+    create_time: '2026-12-22T13:11:07Z',
+    update_time: '2026-12-22T13:29:33Z',
+    parent_conversation_id: parentId,
+    root_conversation_id: parentId,
+  });
+
+  // Backwards-compatible fetchConversationTitle wrapper
+  const wrappedTitle = await fetchConversationTitle(VALID_UUID, {
+    env,
+    fetchImpl: async () => ({
+      ok: true,
+      async json() {
+        return { annotations: { title: 'Wrapper Title' }, state: { runState: 'RUN_STATE_IDLE' } };
+      },
+    }),
+  });
+  assert.equal(wrappedTitle, 'Wrapper Title');
+
+  // Non-loopback host, missing env, invalid UUID, HTTP 500, timeout -> null
+  let called = 0;
+  const guardFetch = async () => { called += 1; return { ok: true, async json() { return {}; } }; };
+  assert.equal(await fetchConversationMeta(VALID_UUID, { env: { ANTIGRAVITY_LS_ADDRESS: 'evil.example:443', ANTIGRAVITY_CSRF_TOKEN: 'x' }, fetchImpl: guardFetch }), null);
+  assert.equal(await fetchConversationMeta(VALID_UUID, { env: {}, fetchImpl: guardFetch }), null);
+  assert.equal(await fetchConversationMeta('../../etc/passwd', { env, fetchImpl: guardFetch }), null);
+  assert.equal(called, 0);
+
+  assert.equal(await fetchConversationMeta(VALID_UUID, { env, fetchImpl: async () => ({ ok: false, status: 500 }) }), null);
+  const timedOutMeta = await fetchConversationMeta(VALID_UUID, {
+    env,
+    timeoutMs: 50,
+    fetchImpl: (_url, opts) => new Promise((_resolve, reject) => {
+      opts.signal.addEventListener('abort', () => reject(new Error('aborted')));
+    }),
+  });
+  assert.equal(timedOutMeta, null);
+
+  // fetchChildConversations: empty proto `{}` -> [] (NOT error)
+  const emptyKids = await fetchChildConversations(VALID_UUID, {
+    env,
+    fetchImpl: async (url, opts) => {
+      assert.equal(url, 'http://127.0.0.1:41234/product.v1.ConversationService/ListConversations');
+      assert.equal(opts.redirect, 'error');
+      const body = JSON.parse(opts.body);
+      assert.equal(body.parentConversationId, VALID_UUID);
+      assert.equal(body.includeArchived, true);
+      return { ok: true, async json() { return {}; } };
+    },
+  });
+  assert.deepEqual(emptyKids, []);
+
+  // Filters malformed child IDs and normalizes valid children
+  const mixedKids = await fetchChildConversations(VALID_UUID, {
+    env,
+    fetchImpl: async () => ({
+      ok: true,
+      async json() {
+        return {
+          conversations: [
+            { id: '../../bad-id', state: { runState: 'RUN_STATE_RUNNING' } },
+            {
+              id: childId,
+              metadata: {
+                createTime: '2026-12-22T13:11:22Z',
+                parentConversationId: VALID_UUID,
+                rootConversationId: VALID_UUID,
+              },
+              annotations: {},
+              state: { runState: 'RUN_STATE_CANCELLING', updateTime: '2026-12-22T13:19:16Z' },
+            },
+          ],
+        };
+      },
+    }),
+  });
+  assert.equal(mixedKids.length, 1);
+  assert.equal(mixedKids[0].id, childId);
+  assert.equal(mixedKids[0].run_state, 'cancelling');
+  assert.equal(mixedKids[0].title, '');
+
+  // Invalid host or HTTP error -> null (distinguishes offline from empty list)
+  assert.equal(await fetchChildConversations(VALID_UUID, { env: { ANTIGRAVITY_LS_ADDRESS: '8.8.8.8:80', ANTIGRAVITY_CSRF_TOKEN: 'x' }, fetchImpl: guardFetch }), null);
+  assert.equal(await fetchChildConversations(VALID_UUID, { env, fetchImpl: async () => ({ ok: false, status: 503 }) }), null);
+  assert.equal(called, 0);
+});
+
+test('GC-S1 & FM-L5: analyzeTranscriptText correlates invoke_subagent and swarm add calls safely without guessing ambiguous parallel IDs', () => {
+  const idA = 'aaaaaaaa-1111-4111-8111-111111111111';
+  const idB = 'bbbbbbbb-2222-4222-8222-222222222222';
+  const idC = 'cccccccc-3333-4333-8333-333333333333';
+  const idD = 'dddddddd-4444-4444-8444-444444444444';
+
+  const lines = [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-22T13:00:00Z', content: '<USER_REQUEST>Audit</USER_REQUEST>' },
+    // Single invoke_subagent followed by GENERIC tool result containing conversationId
+    {
+      step_index: 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-22T13:00:05Z',
+      model: 'gemini-4-neon-xhigh',
+      input_tokens: 20_000,
+      cache_read_tokens: 0,
+      output_tokens: 300,
+      tool_calls: [{ name: 'invoke_subagent', args: { TypeName: 'research', Role: 'Independent Auditor', Model: 'pro', Workspace: 'inherit' } }],
+    },
+    {
+      step_index: 2,
+      source: 'MODEL',
+      type: 'GENERIC',
+      created_at: '2026-12-22T13:00:06Z',
+      content: JSON.stringify({ conversationId: idA, status: 'started' }),
+    },
+    // Parallel 2 invoke_subagent calls with 2 matching GENERIC results
+    {
+      step_index: 3,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-22T13:00:10Z',
+      model: 'gemini-4-neon-xhigh',
+      input_tokens: 2_000,
+      cache_read_tokens: 20_000,
+      output_tokens: 300,
+      tool_calls: [
+        { name: 'invoke_subagent', args: { TypeName: 'research', Role: 'Alpha Reader', Model: 'flash' } },
+        { name: 'invoke_subagent', args: { TypeName: 'browser', Role: 'Beta Checker', Model: 'flash' } },
+      ],
+    },
+    {
+      step_index: 4,
+      source: 'MODEL',
+      type: 'GENERIC',
+      created_at: '2026-12-22T13:00:11Z',
+      content: `Created subagent conversationId: ${idB}`,
+    },
+    {
+      step_index: 5,
+      source: 'MODEL',
+      type: 'GENERIC',
+      created_at: '2026-12-22T13:00:11Z',
+      content: `Created subagent conversation_id="${idC}"`,
+    },
+    // Ambiguous parallel calls (2 calls, only 1 UUID returned) -> MUST NOT guess
+    {
+      step_index: 6,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-22T13:00:20Z',
+      model: 'gemini-4-neon-xhigh',
+      input_tokens: 2_000,
+      cache_read_tokens: 22_000,
+      output_tokens: 300,
+      tool_calls: [
+        { name: 'invoke_subagent', args: { TypeName: 'research', Role: 'Ambiguous One' } },
+        { name: 'invoke_subagent', args: { TypeName: 'research', Role: 'Ambiguous Two' } },
+      ],
+    },
+    {
+      step_index: 7,
+      source: 'MODEL',
+      type: 'GENERIC',
+      created_at: '2026-12-22T13:00:21Z',
+      content: `Only one returned conversationId: ${idD}`,
+    },
+    // Swarm add call
+    {
+      step_index: 8,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-22T13:00:30Z',
+      model: 'gemini-4-neon-xhigh',
+      input_tokens: 1_000,
+      cache_read_tokens: 24_000,
+      output_tokens: 200,
+      tool_calls: [
+        { name: 'swarm', args: { action: 'add', name: 'worker-ui', model: 'gemini-4-hydrogen-high', workspace: 'share' } },
+        { name: 'swarm', args: { action: 'status' } },
+      ],
+    },
+  ];
+
+  const report = analyzeTranscriptText(makeJsonl(lines), VALID_UUID, TEST_CONFIG);
+  assert.ok(Array.isArray(report.subagent_invocations));
+  assert.equal(report.subagent_invocations.length, 6);
+
+  const byRole = new Map(report.subagent_invocations.map((x) => [x.role, x]));
+  assert.equal(byRole.get('Independent Auditor').conversation_id, idA);
+  assert.equal(byRole.get('Independent Auditor').type_name, 'research');
+  assert.equal(byRole.get('Independent Auditor').requested_model, 'pro');
+
+  assert.equal(byRole.get('Alpha Reader').conversation_id, idB);
+  assert.equal(byRole.get('Beta Checker').conversation_id, idC);
+
+  assert.equal(byRole.get('Ambiguous One').conversation_id, '');
+  assert.equal(byRole.get('Ambiguous Two').conversation_id, '');
+
+  assert.equal(byRole.get('worker-ui').type_name, 'swarm');
+  assert.equal(byRole.get('worker-ui').requested_model, 'gemini-4-hydrogen-high');
+});
+
+test('GC-S1, GC-S3, FM-L3: collectSubagentTree handles Depth-2 /boost tree, waiting_subagent, missing transcripts, cycles, caps, and offline fallback', async () => {
+  const rootId = '11111111-1111-4111-8111-111111111111';
+  const d1Id = '22222222-2222-4222-8222-222222222222';
+  const d2RunId = '33333333-3333-4333-8333-333333333333';
+  const d2MissId = '44444444-4444-4444-8444-444444444444';
+
+  const childrenMap = {
+    [rootId]: [
+      { id: rootId, run_state: 'idle', title: '', create_time: '2026-12-22T13:11:00Z', update_time: '2026-12-22T13:19:00Z' }, // cycle self -> ignored
+      { id: d1Id, run_state: 'idle', title: '', create_time: '2026-12-22T13:11:22Z', update_time: '2026-12-22T13:29:47Z' },
+    ],
+    [d1Id]: [
+      { id: rootId, run_state: 'idle', title: '', create_time: '2026-12-22T13:11:00Z', update_time: '2026-12-22T13:29:00Z' }, // cycle parent -> ignored
+      { id: d2RunId, run_state: 'running', title: '', create_time: '2026-12-22T13:29:43Z', update_time: '2026-12-22T13:36:21Z' },
+      { id: d2MissId, run_state: 'idle', title: '', create_time: '2026-12-22T13:11:30Z', update_time: '2026-12-22T13:18:30Z' },
+    ],
+  };
+
+  const reportsMap = {
+    [d1Id]: {
+      ok: true,
+      session_id: d1Id,
+      title: `Session ${d1Id.slice(0, 8)}`,
+      last_model: 'gemini-4-neon-high',
+      model_step_count: 5,
+      tool_call_count: 3,
+      error_count: 0,
+      totals: { uncached_input_tokens: 20_000, output_tokens: 5_000, total_tokens: 65_000, peak_context: 40_000, cache_hit_pct: 61.5 },
+      subagent_invocations: [
+        { conversation_id: d2RunId, role: 'Repo Scanner', type_name: 'research', requested_model: 'carbon' },
+      ],
+    },
+    [d2RunId]: {
+      ok: true,
+      session_id: d2RunId,
+      title: 'Deep scan repos',
+      last_model: 'gemini-4-carbon-high',
+      model_step_count: 3,
+      tool_call_count: 7,
+      error_count: 1,
+      totals: { uncached_input_tokens: 12_000, output_tokens: 3_000, total_tokens: 35_000, peak_context: 25_000, cache_hit_pct: 57.1 },
+      subagent_invocations: [],
+    },
+    [d2MissId]: null, // missing transcript / ENOENT
+  };
+
+  const tree = await collectSubagentTree(rootId, {
+    fetchChildren: async (pid) => childrenMap[pid] || [],
+    readChildReport: async (cid) => {
+      if (cid === d2MissId) return null;
+      return reportsMap[cid] || null;
+    },
+    parentInvocations: [
+      { conversation_id: d1Id, role: 'DeepInvestigator', type_name: 'self', requested_model: 'inherit' },
+    ],
+  });
+
+  assert.equal(tree.available, true);
+  assert.equal(tree.source, 'rpc');
+  assert.equal(tree.total, 3);
+  assert.equal(tree.running_count, 1);
+  assert.equal(tree.cancelling_count, 0);
+  assert.equal(tree.idle_count, 2);
+  assert.equal(tree.truncated, false);
+  assert.equal(tree.total_burn_tokens, 40_000);
+  assert.equal(tree.total_tokens, 100_000);
+  assert.equal(tree.total_steps, 8);
+  assert.equal(tree.total_tool_calls, 10);
+  assert.deepEqual(tree.distinct_models.sort(), ['gemini-4-carbon-high', 'gemini-4-neon-high']);
+
+  const itemById = new Map(tree.items.map((x) => [x.id, x]));
+  assert.equal(itemById.get(d1Id).depth, 1);
+  assert.equal(itemById.get(d1Id).label, 'DeepInvestigator');
+  assert.equal(itemById.get(d1Id).type_name, 'self');
+  assert.equal(itemById.get(d1Id).burn_tokens, 25_000);
+
+  assert.equal(itemById.get(d2RunId).depth, 2);
+  assert.equal(itemById.get(d2RunId).parent_id, d1Id);
+  assert.equal(itemById.get(d2RunId).label, 'Repo Scanner');
+  assert.equal(itemById.get(d2RunId).run_state, 'running');
+  assert.equal(itemById.get(d2RunId).model, 'gemini-4-carbon-high');
+  assert.equal(itemById.get(d2RunId).burn_tokens, 15_000);
+
+  assert.equal(itemById.get(d2MissId).depth, 2);
+  assert.equal(itemById.get(d2MissId).label, `Subagent #${d2MissId.slice(0, 8)}`);
+  assert.equal(itemById.get(d2MissId).model, '');
+  assert.equal(itemById.get(d2MissId).steps, 0);
+  assert.equal(itemById.get(d2MissId).burn_tokens, 0);
+
+  // Effective run state promotes parent IDLE -> waiting_subagent when depth-2 is running
+  assert.equal(computeEffectiveRunState('idle', tree), 'waiting_subagent');
+  assert.equal(computeEffectiveRunState('running', tree), 'running');
+  assert.equal(computeEffectiveRunState('cancelling', tree), 'cancelling');
+  assert.equal(computeEffectiveRunState('idle', { running_count: 0, cancelling_count: 0 }), 'idle');
+  assert.equal(computeEffectiveRunState('unknown', { running_count: 0, cancelling_count: 0 }), 'unknown');
+  assert.equal(computeEffectiveRunState('unknown', { running_count: 1, cancelling_count: 0 }), 'waiting_subagent');
+
+  // Empty RPC `{}` -> []
+  const emptyTree = await collectSubagentTree(rootId, {
+    fetchChildren: async () => [],
+    readChildReport: async () => null,
+    parentInvocations: [],
+  });
+  assert.equal(emptyTree.total, 0);
+  assert.deepEqual(emptyTree.items, []);
+
+  // Offline fallback (fetchChildren returns null) + readChildReport throws EPERM -> isolated
+  const offlineTree = await collectSubagentTree(rootId, {
+    fetchChildren: async () => null,
+    readChildReport: async () => { const e = new Error('EPERM'); e.code = 'EPERM'; throw e; },
+    parentInvocations: [
+      { conversation_id: d1Id, role: 'Offline Worker', type_name: 'research', requested_model: 'flash' },
+      { conversation_id: '', role: 'Unbound Worker', type_name: 'research', requested_model: 'flash' },
+    ],
+  });
+  assert.equal(offlineTree.available, false);
+  assert.equal(offlineTree.source, 'transcript');
+  assert.equal(offlineTree.total, 1);
+  assert.equal(offlineTree.items[0].id, d1Id);
+  assert.equal(offlineTree.items[0].run_state, 'unknown');
+  assert.equal(offlineTree.items[0].label, 'Offline Worker');
+
+  // Cap enforcement (> maxTotal = 25) preserves running nodes & reports exact total + truncated
+  const manyKids = Array.from({ length: 30 }, (_, i) => ({
+    id: `55555555-5555-4555-8555-${String(i).padStart(12, '0')}`,
+    run_state: i === 29 ? 'running' : 'idle',
+    title: '',
+    create_time: '2026-12-22T13:00:00Z',
+    update_time: `2026-12-22T13:${String(i).padStart(2, '0')}:00Z`,
+  }));
+  const capped = await collectSubagentTree(rootId, {
+    fetchChildren: async (pid) => (pid === rootId ? manyKids : []),
+    readChildReport: async () => null,
+    maxTotal: 25,
+  });
+  assert.equal(capped.total, 30);
+  assert.equal(capped.items.length, 25);
+  assert.equal(capped.truncated, true);
+  assert.equal(capped.running_count, 1);
+  assert.ok(capped.items.some((x) => x.run_state === 'running'), 'Active running node must be preserved under cap');
+});
+
+test('GC-S4: check_health.mjs buildHealthSummary parity, backwards-compat string title, SKILL.md, and main.mjs Slice 2 contracts', async () => {
+  const { buildHealthSummary } = await import('../skills/session-health/scripts/check_health.mjs');
+  const baseReport = analyzeTranscriptText(
+    makeJsonl([
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-22T13:00:00Z', content: 'Test' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', created_at: '2026-12-22T13:00:02Z', input_tokens: 20_000, cache_read_tokens: 0, output_tokens: 1_000 },
+    ]),
+    VALID_UUID,
+    TEST_CONFIG,
+  );
+
+  // Backwards-compatible string title
+  const legacy = buildHealthSummary(baseReport, 'Legacy Title');
+  assert.equal(legacy.title, 'Legacy Title');
+  assert.equal(legacy.title_source, 'api');
+  assert.equal(legacy.live_state.available, false);
+  assert.equal(legacy.live_state.effective_run_state, 'unknown');
+  assert.equal(legacy.subagents.total, 0);
+
+  // Full live meta + subagents
+  const full = buildHealthSummary(
+    baseReport,
+    { title: 'Live Title', run_state: 'idle', update_time: '2026-12-22T13:05:00Z', parent_conversation_id: '' },
+    { available: true, source: 'rpc', total: 1, running_count: 1, cancelling_count: 0, idle_count: 0, total_burn_tokens: 15_000, items: [{ id: '22222222-3333-4444-8555-666666666666', depth: 1, label: 'Auditor', run_state: 'running', model: 'gemini-4-carbon-high', burn_tokens: 15_000 }] },
+  );
+  assert.equal(full.live_state.available, true);
+  assert.equal(full.live_state.run_state, 'idle');
+  assert.equal(full.live_state.effective_run_state, 'waiting_subagent');
+  assert.equal(full.live_state.active_subagents, 1);
+  assert.equal(full.subagents.tree_burn_tokens, 21_000 + 15_000);
+
+  const skillMd = readFileSync(new URL('../skills/session-health/SKILL.md', import.meta.url), 'utf8');
+  assert.match(skillMd, /live_state/i);
+  assert.match(skillMd, /subagents/i);
+
+  const mainJs = readFileSync(new URL('../sidecars/pulse/main.mjs', import.meta.url), 'utf8');
+  assert.match(mainJs, /MAX_CACHE_SIZE\s*=\s*30/);
+  assert.match(mainJs, /MAX_SUBAGENT_CACHE_SIZE\s*=\s*40/);
+  assert.match(mainJs, /LIVE_META_TTL_MS\s*=\s*2_?000/);
+  assert.match(mainJs, /fetchConversationMeta/);
+  assert.match(mainJs, /fetchChildConversations/);
+  assert.match(mainJs, /collectSubagentTree/);
+  assert.match(mainJs, /computeEffectiveRunState/);
+  assert.match(mainJs, /live_state/);
+  assert.match(mainJs, /subagents/);
+});
+
+test('FM-L4 & GC-L1..S4: index.html live runState badge, Idle suppression, Depth-2 Subagents UI, EN/VI, tab reset, and XSS escaping', async () => {
+  const html = readFileSync(new URL('../sidecars/pulse/index.html', import.meta.url), 'utf8');
+  const scriptBody = html.match(/<script>([\s\S]*?)<\/script>/i)[1];
+
+  const oldTsSec = Math.floor(Date.now() / 1000) - 600; // 10m ago
+  const subPayload = {
+    ok: true,
+    session_id: VALID_UUID,
+    title: 'Boost Workflow',
+    title_source: 'api',
+    primary_model: 'gemini-4-neon-xhigh',
+    last_model: 'gemini-4-neon-xhigh',
+    models: [{ model: 'gemini-4-neon-xhigh' }],
+    context_window: 1_000_000,
+    ctx_window_pct: 8.1,
+    perf_warn: 150_000,
+    perf_crit: 300_000,
+    config_perf_warn: 150_000,
+    config_perf_crit: 300_000,
+    last_step_timestamp: oldTsSec,
+    user_turn_count: 1,
+    model_step_count: 8,
+    tool_call_count: 17,
+    error_count: 0,
+    cache_miss_count: 0,
+    tokens_reloaded_by_miss: 0,
+    model_switch_count: 0,
+    cache_miss_events: [],
+    compaction_count: 0,
+    compactions: [],
+    orchestrator: { enabled: false, active_phase: '', handoff_count: 0, planner: null, executor: null },
+    runway: null,
+    live_state: {
+      available: true,
+      run_state: 'idle',
+      effective_run_state: 'waiting_subagent',
+      active_subagents: 1,
+      update_time: '2026-12-22T13:36:21Z',
+      parent_conversation_id: '',
+    },
+    subagents: {
+      available: true,
+      source: 'rpc',
+      total: 2,
+      running_count: 1,
+      cancelling_count: 0,
+      idle_count: 1,
+      truncated: false,
+      total_burn_tokens: 40_000,
+      tree_burn_tokens: 100_000,
+      total_tokens: 90_000,
+      total_steps: 7,
+      total_tool_calls: 9,
+      distinct_models: ['gemini-4-neon-high', 'gemini-4-carbon-high'],
+      items: [
+        {
+          id: '22222222-2222-4222-8222-222222222222',
+          parent_id: VALID_UUID,
+          depth: 1,
+          label: 'DeepInvestigator',
+          type_name: 'self',
+          run_state: 'idle',
+          model: 'gemini-4-neon-high',
+          steps: 4,
+          tool_calls: 3,
+          burn_tokens: 25_000,
+          peak_context: 40_000,
+          cache_hit_pct: 61.5,
+          started_at_ms: Date.now() - 120_000,
+          updated_at_ms: Date.now() - 30_000,
+        },
+        {
+          id: '33333333-3333-4333-8333-333333333333',
+          parent_id: '22222222-2222-4222-8222-222222222222',
+          depth: 2,
+          label: 'Repo <img src=x onerror=alert(1)>',
+          type_name: 'research',
+          run_state: 'running',
+          model: '<script>evil()</script>',
+          steps: 3,
+          tool_calls: 6,
+          burn_tokens: 15_000,
+          peak_context: 25_000,
+          cache_hit_pct: 57.1,
+          started_at_ms: Date.now() - 60_000,
+          updated_at_ms: Date.now() - 5_000,
+        },
+      ],
+    },
+    totals: {
+      base_context: 20_000,
+      current_context: 81_200,
+      session_growth: 61_200,
+      uncached_input_tokens: 55_000,
+      output_tokens: 5_000,
+      cache_hit_pct: 78.2,
+      tokens_saved_by_cache: 190_000,
+    },
+    optimum: { score: 95, state: 'ok', label: 'Tiếp tục', reason: 'Ổn định' },
+    token_trend: { trend_label: 'Ổn định', mean_tokens: 20_000 },
+    steps: [],
+    turns: [],
+    tools: [],
+    skills: [],
+  };
+
+  let activePayload = subPayload;
+  let pollFn = null;
+  const elements = new Map();
+  const activeTimers = [];
+
+  function makeClassList() {
+    const set = new Set();
+    return {
+      add: (...cls) => cls.forEach((c) => set.add(c)),
+      remove: (...cls) => cls.forEach((c) => set.delete(c)),
+      toggle: (c, force) => {
+        if (force === undefined) { set.has(c) ? set.delete(c) : set.add(c); }
+        else if (force) set.add(c);
+        else set.delete(c);
+      },
+      contains: (c) => set.has(c),
+    };
+  }
+
+  function makeEl(id = '', dataset = {}) {
+    const attrs = new Map();
+    const listeners = new Map();
+    let _innerHTML = '';
+    const el = {
+      id,
+      dataset: { ...dataset },
+      style: { props: new Map(), setProperty(k, v) { this.props.set(k, String(v)); }, removeProperty(k) { this.props.delete(k); } },
+      hidden: false, disabled: false, open: false, value: '', textContent: '', title: '', scrollTop: 0, children: [], className: '',
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
+      dispatch(type, targetEl = el) { for (const fn of listeners.get(type) || []) fn({ target: targetEl }); },
+      querySelectorAll() { return el.children; },
+      querySelector() { return null; },
+      closest(sel) {
+        if (sel === '[data-lang]' && el.dataset.lang) return el;
+        if (sel === '[data-view-mode]' && el.dataset.viewMode) return el;
+        if (sel === '[data-compact-tab]' && el.dataset.compactTab) return el;
+        if (sel === '.tab-btn' && el.dataset.tab) return el;
+        if (sel === '[data-open-subagents]' && el.dataset.openSubagents) return el;
+        return null;
+      },
+      focus() {}, select() {}, scrollIntoView() {}, contains() { return false; },
+    };
+    el.classList = makeClassList();
+    Object.defineProperty(el, 'innerHTML', {
+      get() { return _innerHTML; },
+      set(v) {
+        _innerHTML = String(v ?? '');
+        for (const m of _innerHTML.matchAll(/\bid="([A-Za-z0-9_-]+)"/g)) {
+          if (!elements.has(m[1])) elements.set(m[1], makeEl(m[1]));
+        }
+      },
+    });
+    if (id) elements.set(id, el);
+    return el;
+  }
+
+  const ids = [
+    'liveDot', 'liveRunBadge', 'viewModeBar', 'modelBadge', 'btnRefresh', 'stateBanner', 'appView',
+    'compactView', 'compactHeader', 'compactMetaBar', 'compactIdleBadge', 'compactBar',
+    'compactCols', 'compactTabsBar', 'compactTabOverviewBtn', 'compactTabSkillsBtn',
+    'compactTabSubagentsBtn', 'compactSkillsPanel', 'compactSubagentsPanel', 'compactIdleHint',
+    'compactFooterHint', 'btnCopyHandoffCompact', 'btnGoDetail', 'detailView', 'statusHeader',
+    'statusRing', 'statusHeroInfo', 'statusBody', 'btnCopyHandoff', 'copyFeedback', 'copyFallbackBox',
+    'accDetails', 'trendBadge', 'chartSvgHost', 'chartTip', 'detailCompactions', 'tabsBar',
+    'tabSkillsBtn', 'tabSubagentsBtn', 'tabPanel', 'settingsMeta', 'inpPerfWarn', 'inpPerfCrit',
+    'btnApplyThresholds', 'btnResetThresholds', 'settingsMsg', 'themeModeBar', 'accentPresetBar',
+    'inpAccentColor', 'inpColorCache', 'inpColorNew', 'inpColorOut', 'btnResetAppearance',
+    'langBar', 'accHistory', 'accSettings',
+  ];
+  for (const id of ids) makeEl(id);
+
+  const btnLangEn = makeEl('', { lang: 'en' });
+  const btnLangVi = makeEl('', { lang: 'vi' });
+  elements.get('langBar').children = [btnLangEn, btnLangVi];
+
+  const compactTabOverviewBtn = elements.get('compactTabOverviewBtn');
+  compactTabOverviewBtn.dataset.compactTab = 'overview';
+  const compactTabSkillsBtn = elements.get('compactTabSkillsBtn');
+  compactTabSkillsBtn.dataset.compactTab = 'skills';
+  const compactTabSubagentsBtn = elements.get('compactTabSubagentsBtn');
+  compactTabSubagentsBtn.dataset.compactTab = 'subagents';
+  elements.get('compactTabsBar').children = [compactTabOverviewBtn, compactTabSkillsBtn, compactTabSubagentsBtn];
+
+  const tabSubagentsBtn = elements.get('tabSubagentsBtn');
+  tabSubagentsBtn.dataset.tab = 'subagents';
+  elements.get('tabsBar').children = [tabSubagentsBtn];
+
+  const sandbox = {
+    window: {
+      sidecar: {
+        conversationId: VALID_UUID,
+        async fetch(url) {
+          if (String(url).includes('/api/preferences')) return { ok: true, async json() { return { ok: true, preferences: {} }; } };
+          return { ok: true, async json() { return activePayload; } };
+        },
+      },
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+    },
+    document: {
+      hidden: false, activeElement: null, documentElement: makeEl('html'), body: makeEl('body'), head: makeEl('head'),
+      getElementById: (id) => elements.get(id) || null,
+      querySelectorAll: () => [],
+      createElement: () => makeEl(),
+    },
+    location: { search: '' },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    navigator: { clipboard: { async writeText() {} } },
+    getComputedStyle: () => ({ getPropertyValue: () => '', backgroundColor: '' }),
+    setInterval: (fn) => { pollFn = fn; return 1; },
+    setTimeout: (fn, ms) => { const id = setTimeout(fn, Math.min(Number(ms) || 0, 5)); activeTimers.push(id); return id; },
+    clearTimeout: (id) => clearTimeout(id),
+    URLSearchParams, Date, Math, Number, String, Boolean, Array, Set, Map, Object, JSON,
+  };
+  sandbox.globalThis = sandbox;
+
+  try {
+    vm.runInNewContext(scriptBody, sandbox);
+    await new Promise((r) => setTimeout(r, 25));
+
+    // 1. waiting_subagent badge visible & Idle suppressed
+    const liveBadge = elements.get('liveRunBadge');
+    assert.equal(liveBadge.hidden, false);
+    assert.match(liveBadge.textContent, /Chờ subagent \(1\)/);
+    assert.equal(elements.get('compactIdleBadge').hidden, true);
+    assert.equal(elements.get('idleBadge').hidden, true);
+    assert.equal(elements.get('compactIdleHint').hidden, true);
+    assert.equal(elements.get('idleHint').hidden, true);
+
+    // 2. Compact summary + tab visible with Tree Burn & XSS escaped
+    assert.equal(compactTabSubagentsBtn.hidden, false);
+    assert.equal(compactTabSubagentsBtn.textContent, 'Subagents (2)');
+    assert.match(elements.get('compactCols').innerHTML, /compact-subagents-line/);
+    assert.match(elements.get('compactCols').innerHTML, /Subagents \(2\)/);
+
+    elements.get('compactTabsBar').dispatch('click', compactTabSubagentsBtn);
+    assert.equal(elements.get('compactSubagentsPanel').hidden, false);
+    const panelHtml = elements.get('compactSubagentsPanel').innerHTML;
+    assert.match(panelHtml, /DeepInvestigator/);
+    assert.match(panelHtml, /subagent-depth-2/);
+    assert.match(panelHtml, /100\.0K/);
+    assert.doesNotMatch(panelHtml, /<img\b|<script\b/i);
+    assert.match(panelHtml, /&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.match(panelHtml, /&lt;script&gt;evil\(\)&lt;\/script&gt;/);
+
+    // 3. Detail tab renders subagents
+    elements.get('tabsBar').dispatch('click', tabSubagentsBtn);
+    assert.match(elements.get('tabPanel').innerHTML, /DeepInvestigator/);
+    assert.match(elements.get('tabPanel').innerHTML, /subagent-depth-2/);
+
+    // 4. EN toggle translates liveRunBadge
+    elements.get('langBar').dispatch('click', btnLangEn);
+    assert.match(liveBadge.textContent, /Waiting subagent \(1\)/);
+
+    // 5. Transition waiting_subagent -> idle resumes Idle badge
+    activePayload = {
+      ...subPayload,
+      live_state: { ...subPayload.live_state, effective_run_state: 'idle', active_subagents: 0 },
+      subagents: { ...subPayload.subagents, running_count: 0, idle_count: 2 },
+    };
+    pollFn();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(liveBadge.textContent, 'Idle');
+    assert.equal(elements.get('compactIdleBadge').hidden, false);
+
+    // 6. Switch to new 0-subagent session with offline RPC -> hides badge, hides Compact tab, resets compactTab
+    activePayload = {
+      ...subPayload,
+      session_id: '99999999-9999-4999-8999-999999999999',
+      live_state: { available: false, run_state: 'unknown', effective_run_state: 'unknown', active_subagents: 0, update_time: '', parent_conversation_id: '' },
+      subagents: { available: false, source: 'rpc', total: 0, running_count: 0, cancelling_count: 0, idle_count: 0, truncated: false, total_burn_tokens: 0, tree_burn_tokens: 60_000, total_tokens: 0, total_steps: 0, total_tool_calls: 0, distinct_models: [], items: [] },
+    };
+    pollFn();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(liveBadge.hidden, true);
+    assert.equal(compactTabSubagentsBtn.hidden, true);
+    assert.equal(elements.get('compactCols').hidden, false, 'compactTab must reset to overview on 0-subagent session');
+    assert.doesNotMatch(elements.get('compactCols').innerHTML, /compact-subagents-line/);
+
+    // 7. running and cancelling badges + Idle suppression + degenerate { total: 2, items: [] } guard
+    activePayload = {
+      ...subPayload,
+      live_state: { ...subPayload.live_state, available: true, run_state: 'running', effective_run_state: 'running', active_subagents: 0 },
+      subagents: { ...subPayload.subagents, total: 2, items: [] },
+    };
+    pollFn();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(liveBadge.textContent, 'Running');
+    assert.equal(elements.get('compactIdleBadge').hidden, true);
+    assert.doesNotMatch(elements.get('compactCols').innerHTML, /compact-subagents-line/);
+
+    activePayload = {
+      ...subPayload,
+      live_state: { ...subPayload.live_state, available: true, run_state: 'cancelling', effective_run_state: 'cancelling', active_subagents: 0 },
+      subagents: { ...subPayload.subagents, total: 0, items: [] },
+    };
+    pollFn();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(liveBadge.textContent, 'Cancelling');
+    assert.equal(elements.get('compactIdleBadge').hidden, true);
+  } finally {
+    activeTimers.forEach((id) => clearTimeout(id));
+  }
+});
+
+test('Slice 2 audit regressions: ignore parentConversationId/rootConversationId, respect maxDepth2Parents=0, and reject JSON arrays from RPC', async () => {
+  const childId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const parentId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const rootId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const d2Id = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+
+  // Important #1: parentConversationId / rootConversationId / foo_conversation_id must NOT be extracted as child ID
+  const jsonl = makeJsonl([
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-22T13:00:00Z', content: '<USER_REQUEST>Test</USER_REQUEST>' },
+    {
+      step_index: 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-22T13:00:05Z',
+      model: 'gemini-4-neon-xhigh',
+      input_tokens: 10_000,
+      cache_read_tokens: 0,
+      output_tokens: 100,
+      tool_calls: [{ name: 'invoke_subagent', args: { TypeName: 'research', Role: 'Clean Auditor' } }],
+    },
+    {
+      step_index: 2,
+      source: 'MODEL',
+      type: 'GENERIC',
+      created_at: '2026-12-22T13:00:06Z',
+      content: JSON.stringify({
+        parentConversationId: parentId,
+        rootConversationId: rootId,
+        other_conversation_id: d2Id,
+        conversationId: childId,
+      }),
+    },
+  ]);
+  const rep = analyzeTranscriptText(jsonl, VALID_UUID, TEST_CONFIG);
+  assert.equal(rep.subagent_invocations.length, 1);
+  assert.equal(rep.subagent_invocations[0].conversation_id, childId);
+
+  // Minor #1: maxDepth2Parents: 0 disables depth-2 expansion
+  let d2Queried = false;
+  const treeNoD2 = await collectSubagentTree(rootId, {
+    maxDepth2Parents: 0,
+    fetchChildren: async (pid) => {
+      if (pid === rootId) return [{ id: childId, run_state: 'idle', create_time: '2026-12-22T13:00:00Z', update_time: '2026-12-22T13:01:00Z' }];
+      d2Queried = true;
+      return [{ id: d2Id, run_state: 'running', create_time: '2026-12-22T13:01:00Z', update_time: '2026-12-22T13:02:00Z' }];
+    },
+    readChildReport: async () => null,
+  });
+  assert.equal(d2Queried, false);
+  assert.equal(treeNoD2.total, 1);
+
+  // Minor #8: array JSON response from RPC returns null cleanly
+  const env = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41234', ANTIGRAVITY_CSRF_TOKEN: 'tok' };
+  const arrMeta = await fetchConversationMeta(childId, {
+    env,
+    fetchImpl: async () => ({ ok: true, async json() { return []; } }),
+  });
+  assert.equal(arrMeta, null);
+  const arrKids = await fetchChildConversations(childId, {
+    env,
+    fetchImpl: async () => ({ ok: true, async json() { return []; } }),
+  });
+  assert.equal(arrKids, null);
 });

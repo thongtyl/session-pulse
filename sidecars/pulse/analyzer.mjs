@@ -32,11 +32,46 @@ function isSafeLoopbackAddress(addr) {
   return Number.isInteger(port) && port >= 1 && port <= 65535;
 }
 
-export async function fetchConversationTitle(
-  conversationId,
-  { env = process.env, fetchImpl = globalThis.fetch, timeoutMs = 1500 } = {},
-) {
-  if (!isValidConversationId(conversationId)) return null;
+const RAW_VOICE_XML_RE = /^(?:<USER_REQUEST>\s*)?<(?:voice_instructions|talker_agent_context)\b/i;
+const GENERIC_SESSION_TITLE_RE = /^Session\s+[0-9a-f]{8}$/i;
+const SUBAGENT_CID_RE = /(?<![A-Za-z0-9_])(?:conversationId|conversation_id)["'\s:=]+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi;
+
+export function normalizeRunState(raw) {
+  const s = String(raw || '').trim().toUpperCase();
+  if (s === 'RUN_STATE_RUNNING' || s === 'RUNNING') return 'running';
+  if (s === 'RUN_STATE_IDLE' || s === 'IDLE') return 'idle';
+  if (s === 'RUN_STATE_CANCELLING' || s === 'CANCELLING') return 'cancelling';
+  return 'unknown';
+}
+
+function extractSafeApiTitle(annotations, state) {
+  const apiTitle = typeof annotations?.title === 'string' ? collapseWs(annotations.title) : '';
+  const apiSummary = typeof state?.summary === 'string' ? collapseWs(state.summary) : '';
+  const safeTitle = RAW_VOICE_XML_RE.test(apiTitle) ? '' : apiTitle;
+  const safeSummary = RAW_VOICE_XML_RE.test(apiSummary) ? '' : apiSummary;
+  const rawTitle = safeTitle || safeSummary;
+  return rawTitle ? truncate(rawTitle, 120) : '';
+}
+
+function normalizeConversationRecord(json, fallbackId = '') {
+  const rawId = typeof json?.id === 'string' ? json.id.trim() : '';
+  const id = isValidConversationId(rawId) ? rawId : (isValidConversationId(fallbackId) ? fallbackId.trim() : '');
+  const rawRunState = typeof json?.state?.runState === 'string' ? json.state.runState.trim() : '';
+  const parentRaw = typeof json?.metadata?.parentConversationId === 'string' ? json.metadata.parentConversationId.trim() : '';
+  const rootRaw = typeof json?.metadata?.rootConversationId === 'string' ? json.metadata.rootConversationId.trim() : '';
+  return {
+    id,
+    title: extractSafeApiTitle(json?.annotations, json?.state),
+    run_state: normalizeRunState(rawRunState),
+    raw_run_state: rawRunState,
+    create_time: typeof json?.metadata?.createTime === 'string' ? json.metadata.createTime.trim() : '',
+    update_time: typeof json?.state?.updateTime === 'string' ? json.state.updateTime.trim() : '',
+    parent_conversation_id: isValidConversationId(parentRaw) ? parentRaw : '',
+    root_conversation_id: isValidConversationId(rootRaw) ? rootRaw : '',
+  };
+}
+
+async function callLoopbackConversationRpc(method, payload, { env = process.env, fetchImpl = globalThis.fetch, timeoutMs = 1500 } = {}) {
   const addr = String(env?.ANTIGRAVITY_LS_ADDRESS || '').trim();
   const csrf = String(env?.ANTIGRAVITY_CSRF_TOKEN || '').trim();
   if (!addr || !csrf || !isSafeLoopbackAddress(addr) || typeof fetchImpl !== 'function') {
@@ -46,7 +81,7 @@ export async function fetchConversationTitle(
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), Math.max(200, Number(timeoutMs) || 1500)) : null;
   try {
-    const res = await fetchImpl(`http://${addr}/product.v1.ConversationService/GetConversation`, {
+    const res = await fetchImpl(`http://${addr}/product.v1.ConversationService/${method}`, {
       method: 'POST',
       redirect: 'error',
       headers: {
@@ -54,23 +89,60 @@ export async function fetchConversationTitle(
         'Connect-Protocol-Version': '1',
         'x-antigravity-csrf-token': csrf,
       },
-      body: JSON.stringify({ conversationId: conversationId.trim() }),
+      body: JSON.stringify(payload),
       signal: controller ? controller.signal : undefined,
     });
     if (!res || !res.ok) return null;
     const json = await res.json();
-    const isRawVoiceXml = (s) => /^(?:<USER_REQUEST>\s*)?<(?:voice_instructions|talker_agent_context)\b/i.test(s);
-    const apiTitle = typeof json?.annotations?.title === 'string' ? collapseWs(json.annotations.title) : '';
-    const apiSummary = typeof json?.state?.summary === 'string' ? collapseWs(json.state.summary) : '';
-    const safeTitle = isRawVoiceXml(apiTitle) ? '' : apiTitle;
-    const safeSummary = isRawVoiceXml(apiSummary) ? '' : apiSummary;
-    const rawTitle = safeTitle || safeSummary;
-    return rawTitle ? truncate(rawTitle, 120) : null;
+    return json && typeof json === 'object' && !Array.isArray(json) ? json : null;
   } catch {
     return null;
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+export async function fetchConversationMeta(conversationId, opts = {}) {
+  if (!isValidConversationId(conversationId)) return null;
+  const cleanId = conversationId.trim();
+  const json = await callLoopbackConversationRpc('GetConversation', { conversationId: cleanId }, opts);
+  if (!json) return null;
+  return normalizeConversationRecord(json, cleanId);
+}
+
+export async function fetchConversationTitle(conversationId, opts = {}) {
+  const meta = await fetchConversationMeta(conversationId, opts);
+  return meta && meta.title ? meta.title : null;
+}
+
+export async function fetchChildConversations(
+  parentConversationId,
+  { env = process.env, fetchImpl = globalThis.fetch, timeoutMs = 1500, pageSize = 50, includeArchived = true } = {},
+) {
+  if (!isValidConversationId(parentConversationId)) return null;
+  const cleanId = parentConversationId.trim();
+  const rawSize = Math.trunc(Number(pageSize) || 50);
+  const safePageSize = clamp(rawSize, 1, 100);
+  const json = await callLoopbackConversationRpc(
+    'ListConversations',
+    {
+      parentConversationId: cleanId,
+      pageSize: safePageSize,
+      includeArchived: Boolean(includeArchived),
+    },
+    { env, fetchImpl, timeoutMs },
+  );
+  if (!json) return null;
+  // Proto JSON omits empty repeated fields (`{}` means 0 children).
+  const rawList = Array.isArray(json.conversations) ? json.conversations : [];
+  const out = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = normalizeConversationRecord(item);
+    if (!rec.id) continue;
+    out.push(rec);
+  }
+  return out;
 }
 
 function normalizeContextWindows(rawWindows) {
@@ -757,6 +829,102 @@ function isPlanReviewStep(step) {
   return /^\[plan review\]/i.test(step.content.trim());
 }
 
+function parseToolArgs(tc) {
+  let args = tc?.args ?? tc?.arguments ?? tc?.function?.arguments;
+  if (typeof args === 'string') {
+    try {
+      args = JSON.parse(args);
+    } catch {
+      return null;
+    }
+  }
+  return args && typeof args === 'object' && !Array.isArray(args) ? args : null;
+}
+
+function extractSubagentToolCalls(toolCalls, stepIdx, tsSec) {
+  if (!Array.isArray(toolCalls) || toolCalls.length === 0) return [];
+  const out = [];
+  for (const tc of toolCalls) {
+    if (!tc || typeof tc !== 'object') continue;
+    const rawName = String(tc.name || tc.tool_name || tc.function?.name || '').trim().toLowerCase();
+    const args = parseToolArgs(tc);
+    if (!args) continue;
+
+    if (rawName === 'invoke_subagent') {
+      const role = collapseWs(unquoteArg(args.Role || args.role || ''));
+      const typeName = collapseWs(unquoteArg(args.TypeName || args.type_name || args.typeName || ''));
+      const requestedModel = collapseWs(unquoteArg(args.Model || args.model || ''));
+      const workspace = collapseWs(unquoteArg(args.Workspace || args.workspace || ''));
+      out.push({
+        conversation_id: '',
+        role: truncate(role || typeName || 'Subagent', 80),
+        type_name: truncate(typeName || 'subagent', 40),
+        requested_model: truncate(requestedModel, 60),
+        workspace: truncate(workspace, 32),
+        step_index: stepIdx,
+        timestamp: tsSec,
+      });
+    } else if (rawName === 'swarm') {
+      const action = String(unquoteArg(args.action || '')).trim().toLowerCase();
+      if (action !== 'add') continue;
+      const name = collapseWs(unquoteArg(args.name || ''));
+      const requestedModel = collapseWs(unquoteArg(args.model || ''));
+      const workspace = collapseWs(unquoteArg(args.workspace || ''));
+      out.push({
+        conversation_id: '',
+        role: truncate(name || 'swarm-worker', 80),
+        type_name: 'swarm',
+        requested_model: truncate(requestedModel, 60),
+        workspace: truncate(workspace, 32),
+        step_index: stepIdx,
+        timestamp: tsSec,
+      });
+    }
+  }
+  return out;
+}
+
+function extractConversationIdsFromContent(content) {
+  if (content === null || content === undefined) return [];
+  const raw = typeof content === 'string' ? content : JSON.stringify(content);
+  const found = [];
+  const seen = new Set();
+  SUBAGENT_CID_RE.lastIndex = 0;
+  let m;
+  while ((m = SUBAGENT_CID_RE.exec(raw)) !== null) {
+    const id = String(m[1] || '').trim();
+    const key = id.toLowerCase();
+    if (isValidConversationId(id) && !seen.has(key)) {
+      seen.add(key);
+      found.push(id);
+    }
+  }
+  return found;
+}
+
+function flushPendingSubagents(pendingBatch, pendingIds, targetList) {
+  if (!pendingBatch || pendingBatch.length === 0) return;
+  const uniqueIds = [];
+  const seen = new Set();
+  for (const id of pendingIds || []) {
+    const key = id.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      uniqueIds.push(id);
+    }
+  }
+  if (pendingBatch.length === uniqueIds.length && uniqueIds.length > 0) {
+    for (let i = 0; i < pendingBatch.length; i++) {
+      pendingBatch[i].conversation_id = uniqueIds[i];
+    }
+  }
+  for (const inv of pendingBatch) {
+    targetList.push(inv);
+  }
+  pendingBatch.length = 0;
+  if (pendingIds) pendingIds.length = 0;
+}
+
 function createRoleAccumulator(role) {
   return {
     role,
@@ -951,6 +1119,9 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
     executor: createRoleAccumulator('executor'),
   };
   const compactions = [];
+  const subagentInvocations = [];
+  const pendingSubagentBatch = [];
+  const pendingSubagentIds = [];
 
   const modelsMap = new Map();
   const toolsMap = new Map();
@@ -1026,6 +1197,15 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
       continue;
     }
 
+    if (stepType === 'USER_INPUT' || stepType === 'PLANNER_RESPONSE') {
+      flushPendingSubagents(pendingSubagentBatch, pendingSubagentIds, subagentInvocations);
+    } else if (stepType === 'GENERIC' && pendingSubagentBatch.length > 0) {
+      const ids = extractConversationIdsFromContent(step.content);
+      for (const id of ids) {
+        pendingSubagentIds.push(id);
+      }
+    }
+
     if (stepType === 'USER_INPUT' && orchestratorDetected && currentPhase === 'executor') {
       currentPhase = 'planner';
     }
@@ -1045,6 +1225,12 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
       toolCallCount += toolDetails.length;
       for (const td of toolDetails) {
         toolsMap.set(td.name, (toolsMap.get(td.name) || 0) + 1);
+      }
+    }
+    if (stepType === 'PLANNER_RESPONSE' && Array.isArray(step.tool_calls) && step.tool_calls.length > 0) {
+      const invs = extractSubagentToolCalls(step.tool_calls, stepIdx, tsSec);
+      for (const inv of invs) {
+        pendingSubagentBatch.push(inv);
       }
     }
 
@@ -1391,6 +1577,8 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
     }
   }
 
+  flushPendingSubagents(pendingSubagentBatch, pendingSubagentIds, subagentInvocations);
+
   const totalInAll = totalUncachedIn + totalCachedIn;
   const totalAll = totalInAll + totalOut;
   const cacheHitPct = totalInAll > 0 ? Math.round((totalCachedIn / totalInAll) * 1000) / 10 : 0;
@@ -1552,6 +1740,7 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
     skills_count: skillsList.length,
     latest_turn_skills: latestTurnSkills,
     skills: skillsList,
+    subagent_invocations: subagentInvocations,
     turns: turnsList,
     steps: modelSteps,
   };
@@ -1729,5 +1918,327 @@ export async function scanRecentSessions(
     limit: safeLimit,
     sessions,
     summary,
+  };
+}
+
+export function computeEffectiveRunState(parentRunState, subagentsSummary = null) {
+  const parent = normalizeRunState(parentRunState);
+  if (parent === 'running') return 'running';
+  if (parent === 'cancelling') return 'cancelling';
+  const activeSubs =
+    safeNonNegInt(subagentsSummary?.running_count) + safeNonNegInt(subagentsSummary?.cancelling_count);
+  if (activeSubs > 0) return 'waiting_subagent';
+  if (parent === 'idle') return 'idle';
+  return 'unknown';
+}
+
+function runStatePriority(state) {
+  if (state === 'running') return 0;
+  if (state === 'cancelling') return 1;
+  if (state === 'idle') return 2;
+  return 3;
+}
+
+function compareSubagentNodes(a, b) {
+  const pa = runStatePriority(a.run_state);
+  const pb = runStatePriority(b.run_state);
+  if (pa !== pb) return pa - pb;
+  const ua = Number(a.updated_at_ms) || 0;
+  const ub = Number(b.updated_at_ms) || 0;
+  if (ub !== ua) return ub - ua;
+  const sa = Number(a.started_at_ms) || 0;
+  const sb = Number(b.started_at_ms) || 0;
+  if (sb !== sa) return sb - sa;
+  return String(a.id || '').localeCompare(String(b.id || ''));
+}
+
+function indexInvocationsById(invocations) {
+  const map = new Map();
+  if (!Array.isArray(invocations)) return map;
+  for (const inv of invocations) {
+    if (!inv || typeof inv !== 'object') continue;
+    const cid = String(inv.conversation_id || '').trim();
+    if (!isValidConversationId(cid)) continue;
+    const key = cid.toLowerCase();
+    if (!map.has(key)) map.set(key, inv);
+  }
+  return map;
+}
+
+function makeEmptySubagentsSummary(available = false, source = 'rpc') {
+  return {
+    available,
+    source,
+    total: 0,
+    running_count: 0,
+    cancelling_count: 0,
+    idle_count: 0,
+    truncated: false,
+    total_burn_tokens: 0,
+    tree_burn_tokens: 0,
+    total_tokens: 0,
+    total_steps: 0,
+    total_tool_calls: 0,
+    distinct_models: [],
+    items: [],
+  };
+}
+
+export async function collectSubagentTree(
+  rootConversationId,
+  {
+    fetchChildren = null,
+    readChildReport = null,
+    parentInvocations = [],
+    maxDepth = 2,
+    maxDepth2Parents = 8,
+    maxTotal = 25,
+  } = {},
+) {
+  if (!isValidConversationId(rootConversationId)) {
+    return makeEmptySubagentsSummary(false, 'rpc');
+  }
+  const cleanRoot = rootConversationId.trim();
+  const safeMaxDepth = Math.max(1, Math.min(2, Math.trunc(Number(maxDepth) || 2)));
+  const rawMaxD2 = Number(maxDepth2Parents);
+  const safeMaxD2Parents = Number.isFinite(rawMaxD2) ? Math.max(0, Math.trunc(rawMaxD2)) : 8;
+  const safeMaxTotal = Math.max(1, Math.trunc(Number(maxTotal) || 25));
+
+  const seenIds = new Set([cleanRoot.toLowerCase()]);
+  const reportCache = new Map();
+  const invByParent = new Map();
+  invByParent.set(cleanRoot.toLowerCase(), indexInvocationsById(parentInvocations));
+
+  const safeFetchChildren = async (parentId) => {
+    if (typeof fetchChildren !== 'function') return null;
+    try {
+      const res = await fetchChildren(parentId);
+      return Array.isArray(res) ? res : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const safeReadReport = async (childId) => {
+    const key = childId.toLowerCase();
+    if (reportCache.has(key)) return reportCache.get(key);
+    let rep = null;
+    if (typeof readChildReport === 'function') {
+      try {
+        const res = await readChildReport(childId);
+        rep = res && res.ok ? res : null;
+      } catch {
+        rep = null;
+      }
+    }
+    reportCache.set(key, rep);
+    return rep;
+  };
+
+  const toNode = (rec, parentId, depth) => ({
+    id: rec.id,
+    parent_id: parentId,
+    depth,
+    rpc_title: typeof rec.title === 'string' && !RAW_VOICE_XML_RE.test(rec.title) ? collapseWs(rec.title) : '',
+    run_state: normalizeRunState(rec.run_state),
+    started_at_ms: parseIsoMs(rec.create_time) || 0,
+    updated_at_ms: parseIsoMs(rec.update_time) || 0,
+  });
+
+  let available = false;
+  let source = 'rpc';
+  const depth1Nodes = [];
+  const rawDepth1 = await safeFetchChildren(cleanRoot);
+
+  if (rawDepth1 !== null) {
+    available = true;
+    source = 'rpc';
+    for (const rec of rawDepth1) {
+      if (!rec || !isValidConversationId(rec.id)) continue;
+      const key = rec.id.toLowerCase();
+      if (seenIds.has(key)) continue;
+      seenIds.add(key);
+      depth1Nodes.push(toNode(rec, cleanRoot, 1));
+    }
+  } else {
+    available = false;
+    source = 'transcript';
+    const rootInvMap = invByParent.get(cleanRoot.toLowerCase());
+    for (const inv of rootInvMap.values()) {
+      const key = inv.conversation_id.toLowerCase();
+      if (seenIds.has(key)) continue;
+      seenIds.add(key);
+      depth1Nodes.push({
+        id: inv.conversation_id,
+        parent_id: cleanRoot,
+        depth: 1,
+        rpc_title: '',
+        run_state: 'unknown',
+        started_at_ms: Number(inv.timestamp) > 0 ? Number(inv.timestamp) * 1000 : 0,
+        updated_at_ms: 0,
+      });
+    }
+  }
+
+  depth1Nodes.sort(compareSubagentNodes);
+
+  const depth2Nodes = [];
+  if (available && safeMaxDepth >= 2 && safeMaxD2Parents > 0 && depth1Nodes.length > 0) {
+    const parentsToExpand = depth1Nodes.slice(0, safeMaxD2Parents);
+    const expanded = await Promise.allSettled(
+      parentsToExpand.map(async (node) => {
+        const [rep, kids] = await Promise.all([
+          safeReadReport(node.id),
+          safeFetchChildren(node.id),
+        ]);
+        return { node, rep, kids };
+      }),
+    );
+    for (const res of expanded) {
+      if (res.status !== 'fulfilled') continue;
+      const { node, rep, kids } = res.value;
+      if (rep && Array.isArray(rep.subagent_invocations)) {
+        invByParent.set(node.id.toLowerCase(), indexInvocationsById(rep.subagent_invocations));
+      }
+      if (!Array.isArray(kids)) continue;
+      for (const rec of kids) {
+        if (!rec || !isValidConversationId(rec.id)) continue;
+        const key = rec.id.toLowerCase();
+        if (seenIds.has(key)) continue;
+        seenIds.add(key);
+        depth2Nodes.push(toNode(rec, node.id, 2));
+      }
+    }
+  }
+
+  const allNodes = [...depth1Nodes, ...depth2Nodes];
+  if (allNodes.length === 0) {
+    return makeEmptySubagentsSummary(available, source);
+  }
+
+  let runningCount = 0;
+  let cancellingCount = 0;
+  let idleCount = 0;
+  for (const n of allNodes) {
+    if (n.run_state === 'running') runningCount += 1;
+    else if (n.run_state === 'cancelling') cancellingCount += 1;
+    else if (n.run_state === 'idle') idleCount += 1;
+  }
+
+  const prioritized = allNodes.slice().sort(compareSubagentNodes);
+  const selected = prioritized.slice(0, safeMaxTotal);
+  const truncated = allNodes.length > selected.length;
+
+  await Promise.allSettled(selected.map((node) => safeReadReport(node.id)));
+
+  // Order selected nodes cleanly: depth-1 ordered by priority, each followed immediately by its depth-2 children.
+  const selectedIdSet = new Set(selected.map((n) => n.id.toLowerCase()));
+  const selectedD1 = selected.filter((n) => n.depth === 1).sort(compareSubagentNodes);
+  const d2ByParent = new Map();
+  for (const n of selected) {
+    if (n.depth !== 2) continue;
+    const pk = n.parent_id.toLowerCase();
+    if (!d2ByParent.has(pk)) d2ByParent.set(pk, []);
+    d2ByParent.get(pk).push(n);
+  }
+  const ordered = [];
+  for (const d1 of selectedD1) {
+    ordered.push(d1);
+    const kids = d2ByParent.get(d1.id.toLowerCase());
+    if (kids) {
+      kids.sort(compareSubagentNodes);
+      for (const k of kids) ordered.push(k);
+    }
+  }
+  for (const n of selected) {
+    if (n.depth === 2 && !selectedIdSet.has(n.parent_id.toLowerCase())) {
+      ordered.push(n);
+    }
+  }
+
+  let totalBurnTokens = 0;
+  let totalTokens = 0;
+  let totalSteps = 0;
+  let totalToolCalls = 0;
+  const modelsSeen = [];
+  const modelsSet = new Set();
+
+  const items = ordered.map((node) => {
+    const rep = reportCache.get(node.id.toLowerCase()) || null;
+    const parentInvMap = invByParent.get(node.parent_id.toLowerCase());
+    const inv = parentInvMap ? parentInvMap.get(node.id.toLowerCase()) : null;
+
+    const rawRepTitle = rep && typeof rep.title === 'string' ? collapseWs(rep.title) : '';
+    const repTitle =
+      rawRepTitle && !GENERIC_SESSION_TITLE_RE.test(rawRepTitle) && !RAW_VOICE_XML_RE.test(rawRepTitle)
+        ? rawRepTitle
+        : '';
+
+    const label =
+      (inv && inv.role) ||
+      node.rpc_title ||
+      repTitle ||
+      `Subagent #${node.id.slice(0, 8)}`;
+
+    const rawModel = rep ? String(rep.last_model || rep.primary_model || '').trim() : '';
+    const model = rawModel && rawModel !== 'unknown' ? rawModel : '';
+    if (model && !modelsSet.has(model)) {
+      modelsSet.add(model);
+      modelsSeen.push(model);
+    }
+
+    const uncachedIn = safeNonNegInt(rep?.totals?.uncached_input_tokens);
+    const outTok = safeNonNegInt(rep?.totals?.output_tokens);
+    const burnTokens = uncachedIn + outTok;
+    const nodeTotalTokens = safeNonNegInt(rep?.totals?.total_tokens);
+    const steps = safeNonNegInt(rep?.model_step_count);
+    const toolCalls = safeNonNegInt(rep?.tool_call_count);
+    const errors = safeNonNegInt(rep?.error_count);
+    const peakContext = safeNonNegInt(rep?.totals?.peak_context);
+    const cacheHitPct = Number.isFinite(Number(rep?.totals?.cache_hit_pct))
+      ? Math.max(0, Math.round(Number(rep.totals.cache_hit_pct) * 10) / 10)
+      : 0;
+
+    totalBurnTokens += burnTokens;
+    totalTokens += nodeTotalTokens;
+    totalSteps += steps;
+    totalToolCalls += toolCalls;
+
+    return {
+      id: node.id,
+      parent_id: node.parent_id,
+      depth: node.depth,
+      label: truncate(label, 120),
+      type_name: inv?.type_name || '',
+      requested_model: inv?.requested_model || '',
+      run_state: node.run_state,
+      model,
+      steps,
+      tool_calls: toolCalls,
+      errors,
+      burn_tokens: burnTokens,
+      total_tokens: nodeTotalTokens,
+      peak_context: peakContext,
+      cache_hit_pct: cacheHitPct,
+      started_at_ms: node.started_at_ms || (rep?.first_timestamp ? rep.first_timestamp * 1000 : 0),
+      updated_at_ms: node.updated_at_ms || (rep?.last_timestamp ? rep.last_timestamp * 1000 : 0),
+    };
+  });
+
+  return {
+    available,
+    source,
+    total: allNodes.length,
+    running_count: runningCount,
+    cancelling_count: cancellingCount,
+    idle_count: idleCount,
+    truncated,
+    total_burn_tokens: totalBurnTokens,
+    tree_burn_tokens: totalBurnTokens,
+    total_tokens: totalTokens,
+    total_steps: totalSteps,
+    total_tool_calls: totalToolCalls,
+    distinct_models: modelsSeen,
+    items,
   };
 }

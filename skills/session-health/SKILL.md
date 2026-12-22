@@ -18,7 +18,7 @@ node "<skill-dir>/scripts/check_health.mjs"
 
 - The script automatically reads the active session UUID from `ANTIGRAVITY_CONVERSATION_ID`.
 - If `ANTIGRAVITY_CONVERSATION_ID` is not set in the shell, pass `--conversation-id <UUID>` explicitly.
-- Strictly local and read-only (`transcript.jsonl` + `config.json` only; zero external network calls, zero file writes or deletes).
+- Strictly local and read-only (`transcript.jsonl` + `config.json`, plus optional loopback-only `ConversationService` RPC via `ANTIGRAVITY_LS_ADDRESS` for live state and subagent metadata; zero external network calls, zero file writes or deletes).
 
 ## Response Format
 
@@ -32,6 +32,8 @@ Reply concisely in the **same language as the user's message** (e.g., English or
    - **Cache Misses & Model Switches (only when > 0):** if `cache_miss_count > 0` or `model_switch_count > 0`, add one concise line showing `cache_miss_count` (`tokens_reloaded_by_miss` tokens reloaded), `model_switch_count`, and the recent causes from `cache_miss_events`.
    - **Planner vs Executor Split (only when `orchestrator.enabled` is true):** show `orchestrator.active_phase`, `orchestrator.handoff_count`, and a concise 2-row comparison of `planner` vs `executor` (`model`, `steps`, `burn_tokens` & `burn_share_pct%`, `cache_hit_pct%`).
    - **Context Runway & Compactions (when available):** if `runway.status` is `projected`, `warn_reached`, `overloaded`, or `stable`, show average `+tok/turn` and estimated turns to Warn/Overload. If `compaction_count > 0`, mention the latest compaction savings from `compactions`.
+   - **Live Status (`live_state`):** when `live_state.available` is `true` or `live_state.effective_run_state !== "unknown"`, show the active state (`running`, `waiting_subagent`, `cancelling`, or `idle`) and `live_state.active_subagents`.
+   - **Subagents (`subagents`, only when `subagents.total > 0`):** show total count (depth 1–2), running count, distinct models (`subagents.distinct_models`), subagent burn (`subagents.total_burn_tokens`), and total tree burn (`subagents.tree_burn_tokens`).
 2. **Top 3 Context-Growth Steps (`top_heavy_steps`):**
    - List each step concisely: `Step #step_index (Turn turn_index)` · `+delta_context` (`uncached_input_tokens` new, `cache_hit_rate%` cache) · primary tool names if present.
    - If `top_heavy_steps` is empty, note that the session has no metered token steps yet.

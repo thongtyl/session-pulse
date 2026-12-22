@@ -3,13 +3,16 @@
 // so Side Panel and /session-health always report identical Pure Token metrics.
 
 import { realpathSync } from 'node:fs';
-import { access } from 'node:fs/promises';
+import { access, lstat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   analyzeTranscriptFile,
-  fetchConversationTitle,
+  collectSubagentTree,
+  computeEffectiveRunState,
+  fetchChildConversations,
+  fetchConversationMeta,
   isValidConversationId,
   loadConfig,
 } from '../../../sidecars/pulse/analyzer.mjs';
@@ -53,10 +56,50 @@ function getActionRecommendation(perfZone, optState, compactionPending = false) 
   return 'Ngữ cảnh đang nhẹ — tiếp tục làm việc thoải mái.';
 }
 
-export function buildHealthSummary(report, apiTitle = null) {
+export function buildHealthSummary(report, apiMetaOrTitle = null, subagents = null) {
   const totals = report.totals || {};
   const opt = report.optimum || {};
   const steps = Array.isArray(report.steps) ? report.steps : [];
+  const metaObj = apiMetaOrTitle && typeof apiMetaOrTitle === 'object' ? apiMetaOrTitle : null;
+  const apiTitle = typeof apiMetaOrTitle === 'string'
+    ? apiMetaOrTitle
+    : (metaObj && typeof metaObj.title === 'string' && metaObj.title ? metaObj.title : null);
+  const parentBurn =
+    (Number(totals.uncached_input_tokens) || 0) +
+    (Number(totals.output_tokens) || 0);
+  const normalizedSubagents = subagents && typeof subagents === 'object'
+    ? {
+        ...subagents,
+        tree_burn_tokens: parentBurn + (Number(subagents.total_burn_tokens) || 0),
+      }
+    : {
+        available: false,
+        source: 'rpc',
+        total: 0,
+        running_count: 0,
+        cancelling_count: 0,
+        idle_count: 0,
+        truncated: false,
+        total_burn_tokens: 0,
+        tree_burn_tokens: parentBurn,
+        total_tokens: 0,
+        total_steps: 0,
+        total_tool_calls: 0,
+        distinct_models: [],
+        items: [],
+      };
+  const effectiveRunState = computeEffectiveRunState(metaObj?.run_state, normalizedSubagents);
+  const activeSubagents =
+    (Number(normalizedSubagents.running_count) || 0) +
+    (Number(normalizedSubagents.cancelling_count) || 0);
+  const liveState = {
+    available: Boolean(metaObj),
+    run_state: metaObj ? metaObj.run_state || 'unknown' : 'unknown',
+    effective_run_state: effectiveRunState,
+    active_subagents: activeSubagents,
+    update_time: metaObj?.update_time || '',
+    parent_conversation_id: metaObj?.parent_conversation_id || '',
+  };
 
   const usageSteps = steps.filter((s) => s.has_usage);
   const growingSteps = usageSteps.filter((s) => s.delta_context > 0);
@@ -143,9 +186,32 @@ export function buildHealthSummary(report, apiTitle = null) {
     skills_count: skills.length,
     latest_turn_skills: latestTurnSkills,
     skills,
+    live_state: liveState,
+    subagents: normalizedSubagents,
     reason: opt.reason || '',
     recommendation: getActionRecommendation(report.perf_zone, opt.state, Boolean(report.compaction_pending)),
   };
+}
+
+async function readSubagentTranscript(childId, baseDir, config) {
+  if (!isValidConversationId(childId)) return null;
+  const cleanId = childId.trim();
+  const sources = [
+    join(baseDir, 'antigravity', 'brain'),
+    join(baseDir, 'antigravity-cli', 'brain'),
+  ];
+  for (const dir of sources) {
+    const candidate = join(dir, cleanId, '.system_generated', 'logs', 'transcript.jsonl');
+    try {
+      const st = await lstat(candidate);
+      if (!st.isFile() || st.isSymbolicLink() || st.size === 0) continue;
+      const rep = await analyzeTranscriptFile(candidate, cleanId, config);
+      return rep && rep.ok ? rep : null;
+    } catch {
+      continue;
+    }
+  }
+  return null;
 }
 
 export async function runHealthCheck(
@@ -162,15 +228,20 @@ export async function runHealthCheck(
     return { ok: false, error: 'no-transcript', session_id: cleanId };
   }
 
-  const [config, apiTitle] = await Promise.all([
+  const [config, apiMeta] = await Promise.all([
     loadConfig(configPath),
-    fetchConversationTitle(cleanId, { env }),
+    fetchConversationMeta(cleanId, { env }),
   ]);
   const report = await analyzeTranscriptFile(found.path, cleanId, config);
   if (!report.ok) {
     return report;
   }
-  return buildHealthSummary(report, apiTitle);
+  const subagents = await collectSubagentTree(cleanId, {
+    fetchChildren: (pid) => fetchChildConversations(pid, { env }),
+    readChildReport: (cid) => readSubagentTranscript(cid, baseDir, config),
+    parentInvocations: report.subagent_invocations || [],
+  });
+  return buildHealthSummary(report, apiMeta, subagents);
 }
 
 function parseCliConversationId(argv, env) {

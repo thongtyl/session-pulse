@@ -1385,6 +1385,147 @@
       background: var(--surface);
       font-weight: 600;
     }
+    @keyframes livePulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.4; }
+    }
+    .run-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--dim);
+      white-space: nowrap;
+      flex-shrink: 0;
+      line-height: 1.25;
+    }
+    .run-badge::before {
+      content: '';
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+      flex-shrink: 0;
+    }
+    .run-badge.running {
+      color: var(--ok);
+      background: var(--ok-bg);
+      border-color: transparent;
+    }
+    .run-badge.running::before {
+      animation: livePulse 1.2s ease-in-out infinite;
+    }
+    .run-badge.waiting {
+      color: var(--accent);
+      background: var(--accent-soft);
+      border-color: transparent;
+    }
+    .run-badge.waiting::before {
+      animation: livePulse 1.2s ease-in-out infinite;
+    }
+    .run-badge.cancelling {
+      color: var(--warn);
+      background: var(--warn-bg);
+      border-color: transparent;
+    }
+    .run-badge.idle {
+      color: var(--dim);
+      background: var(--surface);
+      border-color: var(--border);
+    }
+    .compact-subagents-line {
+      width: 100%;
+      margin-top: 6px;
+      padding: 5px 8px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--fg);
+      font-size: 11.5px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      text-align: left;
+      flex-wrap: wrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .compact-subagents-line:not(:disabled):hover {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .compact-subagents-meta {
+      color: var(--dim);
+      font-weight: 500;
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 11px;
+    }
+    .subagent-tree-summary {
+      font-size: 12px;
+      color: var(--dim);
+      padding: 7px 9px;
+      border-radius: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      margin-bottom: 7px;
+      line-height: 1.45;
+      overflow-wrap: anywhere;
+      font-variant-numeric: tabular-nums;
+    }
+    .subagent-tree-summary strong {
+      color: var(--fg);
+      font-family: ui-monospace, Consolas, monospace;
+    }
+    .subagent-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 9px;
+      font-size: 12.5px;
+    }
+    .subagent-depth-2 {
+      margin-left: 14px;
+      border-left: 2px solid var(--accent);
+      padding-left: 9px;
+    }
+    .subagent-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--dim);
+      white-space: nowrap;
+    }
+    .subagent-status.running {
+      color: var(--ok);
+      background: var(--ok-bg);
+      border-color: transparent;
+    }
+    .subagent-status.cancelling {
+      color: var(--warn);
+      background: var(--warn-bg);
+      border-color: transparent;
+    }
+    .subagent-status.idle {
+      color: var(--dim);
+      background: var(--card);
+    }
+    .subagent-indent {
+      color: var(--accent);
+      font-family: ui-monospace, Consolas, monospace;
+      margin-right: 3px;
+    }
   </style>
 </head>
 <body>
@@ -1392,6 +1533,7 @@
     <div class="brand">
       <span id="liveDot" class="pulse-dot"></span>
       <span class="brand-title">Session Pulse</span>
+      <span id="liveRunBadge" class="run-badge" hidden></span>
     </div>
     <div class="topbar-actions">
       <div id="viewModeBar" class="view-switch" role="group" aria-label="Chế độ hiển thị">
@@ -1421,9 +1563,11 @@
         <div id="compactTabsBar" class="tabs compact-tabs" role="tablist">
           <button type="button" id="compactTabOverviewBtn" class="tab-btn active" data-compact-tab="overview" role="tab" aria-selected="true" aria-controls="compactCols">Tổng quan</button>
           <button type="button" id="compactTabSkillsBtn" class="tab-btn" data-compact-tab="skills" role="tab" aria-selected="false" aria-controls="compactSkillsPanel">Skills</button>
+          <button type="button" id="compactTabSubagentsBtn" class="tab-btn" data-compact-tab="subagents" role="tab" aria-selected="false" aria-controls="compactSubagentsPanel" hidden>Subagents</button>
         </div>
         <div id="compactCols" class="compact-cols" role="tabpanel"></div>
         <div id="compactSkillsPanel" class="list-wrap compact-skills-panel" role="tabpanel" hidden></div>
+        <div id="compactSubagentsPanel" class="list-wrap compact-skills-panel" role="tabpanel" hidden></div>
         <div id="compactIdleHint" class="idle-hint" hidden></div>
         <div class="compact-footer">
           <button id="btnCopyHandoffCompact" type="button" class="primary copy-btn" title="Sao chép prompt handoff để lưu trạng thái phiên">
@@ -1486,6 +1630,7 @@
           <button type="button" class="tab-btn" data-tab="turns">Turns</button>
           <button type="button" class="tab-btn" data-tab="tools">Tools</button>
           <button type="button" class="tab-btn" id="tabSkillsBtn" data-tab="skills">Skills</button>
+          <button type="button" class="tab-btn" id="tabSubagentsBtn" data-tab="subagents">Subagents</button>
         </div>
         <div id="tabPanel" class="list-wrap"></div>
       </div>
@@ -1608,6 +1753,7 @@
       };
 
       const liveDot = document.getElementById('liveDot');
+      const liveRunBadge = document.getElementById('liveRunBadge');
       const viewModeBar = document.getElementById('viewModeBar');
       const modelBadge = document.getElementById('modelBadge');
       const btnRefresh = document.getElementById('btnRefresh');
@@ -1620,8 +1766,10 @@
       const compactTabsBar = document.getElementById('compactTabsBar');
       const compactTabOverviewBtn = document.getElementById('compactTabOverviewBtn');
       const compactTabSkillsBtn = document.getElementById('compactTabSkillsBtn');
+      const compactTabSubagentsBtn = document.getElementById('compactTabSubagentsBtn');
       const compactCols = document.getElementById('compactCols');
       const compactSkillsPanel = document.getElementById('compactSkillsPanel');
+      const compactSubagentsPanel = document.getElementById('compactSubagentsPanel');
       const compactIdleHint = document.getElementById('compactIdleHint');
       const compactFooterHint = document.getElementById('compactFooterHint');
       const btnCopyHandoffCompact = document.getElementById('btnCopyHandoffCompact');
@@ -1650,6 +1798,7 @@
       const detailCompactions = document.getElementById('detailCompactions');
       const tabsBar = document.getElementById('tabsBar');
       const tabSkillsBtn = document.getElementById('tabSkillsBtn');
+      const tabSubagentsBtn = document.getElementById('tabSubagentsBtn');
       const tabPanel = document.getElementById('tabPanel');
       const settingsMeta = document.getElementById('settingsMeta');
       const inpPerfWarn = document.getElementById('inpPerfWarn');
@@ -2287,11 +2436,59 @@
         return { idleSec, label: `Nghỉ: ${durTxt}`, warn, hint };
       }
 
+      function getEffectiveRunState(data) {
+        const eff = String(data?.live_state?.effective_run_state || data?.live_state?.run_state || '').trim().toLowerCase();
+        if (eff === 'running' || eff === 'waiting_subagent' || eff === 'cancelling' || eff === 'idle') return eff;
+        return 'unknown';
+      }
+
+      function renderLiveRunBadge(data) {
+        if (!liveRunBadge) return;
+        const isEn = typeof uiLang === 'string' && uiLang === 'en';
+        const state = getEffectiveRunState(data);
+        const available = Boolean(data?.live_state?.available);
+        const activeSubs = Math.max(0, Number(data?.live_state?.active_subagents) || ((Number(data?.subagents?.running_count) || 0) + (Number(data?.subagents?.cancelling_count) || 0)));
+        if (state === 'unknown' && !available) {
+          liveRunBadge.hidden = true;
+          liveRunBadge.textContent = '';
+          liveRunBadge.className = 'run-badge';
+          return;
+        }
+        if (state === 'running') {
+          liveRunBadge.hidden = false;
+          liveRunBadge.className = 'run-badge running';
+          liveRunBadge.textContent = isEn ? 'Running' : 'Đang chạy';
+          liveRunBadge.title = isEn ? 'Current session is actively running' : 'Phiên hiện tại đang chạy';
+        } else if (state === 'waiting_subagent') {
+          liveRunBadge.hidden = false;
+          liveRunBadge.className = 'run-badge waiting';
+          const cntSuffix = activeSubs > 0 ? ` (${activeSubs})` : '';
+          liveRunBadge.textContent = isEn ? `Waiting subagent${cntSuffix}` : `Chờ subagent${cntSuffix}`;
+          liveRunBadge.title = isEn ? 'Parent is idle while subagent(s) are still running' : 'Phiên cha đang chờ subagent chạy xong';
+        } else if (state === 'cancelling') {
+          liveRunBadge.hidden = false;
+          liveRunBadge.className = 'run-badge cancelling';
+          liveRunBadge.textContent = isEn ? 'Cancelling' : 'Đang hủy';
+          liveRunBadge.title = isEn ? 'Cancellation in progress' : 'Đang dừng lượt chạy';
+        } else if (state === 'idle') {
+          liveRunBadge.hidden = false;
+          liveRunBadge.className = 'run-badge idle';
+          liveRunBadge.textContent = isEn ? 'Idle' : 'Rảnh';
+          liveRunBadge.title = isEn ? 'No active run' : 'Phiên đang rảnh';
+        } else {
+          liveRunBadge.hidden = true;
+          liveRunBadge.textContent = '';
+          liveRunBadge.className = 'run-badge';
+        }
+      }
+
       function updateIdleIndicator() {
         const badge = document.getElementById('idleBadge');
         const hintEl = document.getElementById('idleHint');
         const compactIdleBadge = document.getElementById('compactIdleBadge');
-        if (!currentData || !currentData.ok) {
+        const effState = currentData && currentData.ok ? getEffectiveRunState(currentData) : 'unknown';
+        const isActivelyRunning = effState === 'running' || effState === 'cancelling' || effState === 'waiting_subagent';
+        if (!currentData || !currentData.ok || isActivelyRunning) {
           if (badge) badge.hidden = true;
           if (hintEl) hintEl.hidden = true;
           if (compactIdleBadge) compactIdleBadge.hidden = true;
@@ -2833,6 +3030,11 @@
         modelBadge.textContent = '—';
         modelBadge.title = '';
         liveDot.className = 'pulse-dot';
+        if (liveRunBadge) {
+          liveRunBadge.hidden = true;
+          liveRunBadge.textContent = '';
+          liveRunBadge.className = 'run-badge';
+        }
         stateBanner.innerHTML = `<div class="status-banner ${esc(kind)}">${esc(text)}</div>`;
       }
 
@@ -3032,14 +3234,144 @@
         return { count: skillsArr.length, html: summaryHtml + cardsHtml };
       }
 
+      function fmtElapsed(startedMs, endedMs, isActive, nowMs = Date.now(), isEn = false) {
+        const start = Number(startedMs) || 0;
+        if (start <= 0) return '';
+        const end = isActive ? Number(nowMs) : (Number(endedMs) > start ? Number(endedMs) : start);
+        const sec = Math.max(0, Math.floor((end - start) / 1000));
+        if (sec < 60) return isEn ? `${sec}s` : `${sec}s`;
+        const totalMin = Math.floor(sec / 60);
+        if (totalMin < 60) {
+          const remSec = sec % 60;
+          return isEn ? `${totalMin}m${remSec > 0 ? `${remSec}s` : ''}` : `${totalMin}p${remSec > 0 ? `${remSec}s` : ''}`;
+        }
+        const h = Math.floor(totalMin / 60);
+        const remMin = totalMin % 60;
+        return isEn ? `${h}h${remMin > 0 ? `${remMin}m` : ''}` : `${h}h${remMin > 0 ? `${remMin}p` : ''}`;
+      }
+
+      function updateLiveSubagentTimers() {
+        if (!document || typeof document.querySelectorAll !== 'function') return;
+        const isEn = typeof uiLang === 'string' && uiLang === 'en';
+        const nowMs = Date.now();
+        for (const el of document.querySelectorAll('[data-subagent-started]')) {
+          const isActive = el.dataset && el.dataset.subagentActive === '1';
+          if (!isActive) continue;
+          const started = Number(el.dataset.subagentStarted) || 0;
+          const txt = fmtElapsed(started, nowMs, true, nowMs, isEn);
+          if (txt) el.textContent = txt;
+        }
+      }
+
+      function buildSubagentsPanelHtml(data, isEn) {
+        const sub = data?.subagents || {};
+        const items = Array.isArray(sub.items) ? sub.items.filter((x) => x && typeof x === 'object') : [];
+        const total = Math.max(items.length, Number(sub.total) || 0);
+        if (total === 0 || items.length === 0) {
+          return {
+            total: 0,
+            html: `<div class="preview-txt">${isEn ? 'No subagents spawned in this session.' : 'Phiên này chưa gọi subagent nào.'}</div>`,
+          };
+        }
+        const parentBurn =
+          (Number(data?.totals?.uncached_input_tokens) || 0) +
+          (Number(data?.totals?.output_tokens) || 0);
+        const subBurn = Number(sub.total_burn_tokens) || 0;
+        const treeBurn = Number(sub.tree_burn_tokens) || (parentBurn + subBurn);
+        const runningCnt = Number(sub.running_count) || 0;
+        const cancellingCnt = Number(sub.cancelling_count) || 0;
+        const idleCnt = Number(sub.idle_count) || 0;
+        const modelsArr = Array.isArray(sub.distinct_models) ? sub.distinct_models.filter(Boolean) : [];
+        const modelsTxt = modelsArr.length > 0 ? modelsArr.map((m) => shortModelName(m)).join(', ') : '—';
+        const statusSummaryParts = [];
+        if (runningCnt > 0) statusSummaryParts.push(isEn ? `${runningCnt} running` : `${runningCnt} đang chạy`);
+        if (cancellingCnt > 0) statusSummaryParts.push(isEn ? `${cancellingCnt} cancelling` : `${cancellingCnt} đang hủy`);
+        if (idleCnt > 0) statusSummaryParts.push(isEn ? `${idleCnt} idle` : `${idleCnt} xong/rảnh`);
+        const capNote = sub.truncated
+          ? ` · ${isEn ? `Showing ${items.length}/${total}` : `Hiển thị ${items.length}/${total}`}`
+          : '';
+        const sourceNote = sub.available === false
+          ? ` · ${isEn ? 'Offline transcript fallback' : 'Chế độ offline (từ transcript)'}`
+          : '';
+
+        const summaryHtml = `
+          <div class="subagent-tree-summary">
+            <div>${isEn ? 'Tree Burn:' : 'Tổng đốt toàn cây:'} <strong>${esc(fmtTok(treeBurn))}</strong> (${isEn ? 'Parent' : 'Cha'} ${esc(fmtTok(parentBurn))} + Sub ${esc(fmtTok(subBurn))})</div>
+            <div>${esc(statusSummaryParts.join(' · ') || `${total}`)}${esc(capNote)}${esc(sourceNote)} · Models: <span class="mono">${esc(modelsTxt)}</span></div>
+          </div>
+        `;
+
+        const nowMs = Date.now();
+        const cardsHtml = items.map((item) => {
+          const depth = Number(item.depth) || 1;
+          const isDepth2 = depth >= 2;
+          const st = item.run_state === 'running' || item.run_state === 'cancelling' || item.run_state === 'idle' ? item.run_state : 'unknown';
+          const isActive = st === 'running' || st === 'cancelling';
+          const stLabel = st === 'running'
+            ? (isEn ? 'Running' : 'Đang chạy')
+            : st === 'cancelling'
+              ? (isEn ? 'Cancelling' : 'Đang hủy')
+              : st === 'idle'
+                ? (isEn ? 'Idle' : 'Rảnh')
+                : (isEn ? 'Unknown' : 'Không rõ');
+          const modelFull = String(item.model || '');
+          const modelShort = modelFull ? shortModelName(modelFull) : '—';
+          const typeTag = item.type_name ? `<span class="tag">${esc(item.type_name)}</span>` : '';
+          const steps = Number(item.steps) || 0;
+          const tools = Number(item.tool_calls) || 0;
+          const burn = Number(item.burn_tokens) || 0;
+          const peak = Number(item.peak_context) || 0;
+          const cachePct = Number(item.cache_hit_pct) || 0;
+          const startedMs = Number(item.started_at_ms) || 0;
+          const updatedMs = Number(item.updated_at_ms) || 0;
+          const elapsedTxt = fmtElapsed(startedMs, updatedMs, isActive, nowMs, isEn);
+          const elapsedHtml = elapsedTxt
+            ? `<span class="mono" data-subagent-started="${esc(startedMs)}" data-subagent-active="${isActive ? '1' : '0'}">${esc(elapsedTxt)}</span>`
+            : '';
+          const indentPrefix = isDepth2 ? '<span class="subagent-indent" aria-hidden="true">↳</span>' : '';
+          const cardCls = isDepth2 ? 'subagent-card subagent-depth-2' : 'subagent-card';
+          return `
+            <div class="${esc(cardCls)}">
+              <div class="item-head">
+                <span class="skill-name">${indentPrefix}${esc(item.label || `Subagent #${String(item.id || '').slice(0, 8)}`)}</span>
+                <div class="skill-badges">
+                  ${typeTag}
+                  <span class="subagent-status ${esc(st)}">${esc(stLabel)}</span>
+                </div>
+              </div>
+              <div class="item-meta">
+                <span class="mono" title="${esc(modelFull || modelShort)}">${esc(modelShort)}</span>
+                <span>${esc(steps)} ${isEn ? 'steps' : 'bước'}</span>
+                <span>${esc(tools)} tools</span>
+                <span class="mono">${isEn ? 'Burn' : 'Đốt'} ${esc(fmtTok(burn))}</span>
+                ${peak > 0 ? `<span class="mono">Peak ${esc(fmtTok(peak))}</span>` : ''}
+                ${steps > 0 ? `<span class="mono">Cache ${esc(cachePct)}%</span>` : ''}
+                ${elapsedHtml}
+              </div>
+            </div>
+          `;
+        }).join('');
+
+        return { total, html: summaryHtml + cardsHtml };
+      }
+
       function syncCompactTabUi(data, preserveScroll = true) {
         const isEn = typeof uiLang === 'string' && uiLang === 'en';
         const skillsView = buildSkillsPanelHtml(data, isEn);
+        const subView = buildSubagentsPanelHtml(data, isEn);
+        const hasSubs = subView.total > 0;
+        if (!hasSubs && compactTab === 'subagents') {
+          compactTab = 'overview';
+        }
         if (compactTabOverviewBtn) {
           compactTabOverviewBtn.textContent = isEn ? 'Overview' : 'Tổng quan';
         }
         if (compactTabSkillsBtn) {
           compactTabSkillsBtn.textContent = skillsView.count > 0 ? `Skills (${skillsView.count})` : 'Skills';
+        }
+        if (compactTabSubagentsBtn) {
+          compactTabSubagentsBtn.hidden = !hasSubs;
+          compactTabSubagentsBtn.textContent = hasSubs ? `Subagents (${subView.total})` : 'Subagents';
         }
         if (compactTabsBar) {
           for (const btn of compactTabsBar.querySelectorAll('[data-compact-tab]')) {
@@ -3054,8 +3386,17 @@
           compactSkillsPanel.hidden = compactTab !== 'skills';
           compactSkillsPanel.scrollTop = prevScroll;
         }
+        if (compactSubagentsPanel) {
+          const prevScroll = preserveScroll ? compactSubagentsPanel.scrollTop : 0;
+          compactSubagentsPanel.innerHTML = subView.html;
+          compactSubagentsPanel.hidden = !hasSubs || compactTab !== 'subagents';
+          compactSubagentsPanel.scrollTop = prevScroll;
+        }
         if (compactCols) {
-          compactCols.hidden = Boolean(compactSkillsPanel) && compactTab === 'skills';
+          const hideOverview =
+            (Boolean(compactSkillsPanel) && compactTab === 'skills') ||
+            (Boolean(compactSubagentsPanel) && hasSubs && compactTab === 'subagents');
+          compactCols.hidden = hideOverview;
         }
       }
 
@@ -3153,6 +3494,28 @@
           ? `<div class="compact-compaction-line"><span>${isEn ? `Compactions (${compactionsList.length})` : `/compact (${compactionsList.length})`}</span><strong class="mono">${esc(formatCompactionSummary(compactionsList[compactionsList.length - 1], isEn))}</strong></div>`
           : '';
         const orchCompactHtml = renderOrchestratorHtml(data, isEn, true);
+        const subObj = data?.subagents || {};
+        const subItems = Array.isArray(subObj.items) ? subObj.items.filter((x) => x && typeof x === 'object') : [];
+        const subTotal = subItems.length > 0 ? Math.max(subItems.length, Number(subObj.total) || 0) : 0;
+        let compactSubagentsHtml = '';
+        if (subTotal > 0) {
+          const runCnt = Number(subObj.running_count) || 0;
+          const idleCnt = Number(subObj.idle_count) || 0;
+          const cancelCnt = Number(subObj.cancelling_count) || 0;
+          const parts = [];
+          if (runCnt > 0) parts.push(isEn ? `${runCnt} running` : `${runCnt} đang chạy`);
+          if (cancelCnt > 0) parts.push(isEn ? `${cancelCnt} cancelling` : `${cancelCnt} đang hủy`);
+          if (idleCnt > 0) parts.push(isEn ? `${idleCnt} done` : `${idleCnt} xong`);
+          const subModels = Array.isArray(subObj.distinct_models) ? subObj.distinct_models.filter(Boolean) : [];
+          const modelHint = subModels.length > 0 ? subModels.slice(0, 2).map((mm) => shortModelName(mm)).join(', ') + (subModels.length > 2 ? ` +${subModels.length - 2}` : '') : '';
+          const subBurnTxt = `+${fmtTok(Number(subObj.total_burn_tokens) || 0)}`;
+          compactSubagentsHtml = `
+            <button type="button" class="compact-subagents-line" data-open-subagents="1" title="${esc(isEn ? 'Open Subagents tab' : 'Mở tab Subagents')}">
+              <span>Subagents (${esc(subTotal)})${parts.length > 0 ? ` · ${esc(parts.join(' · '))}` : ''}</span>
+              <span class="compact-subagents-meta">${modelHint ? `${esc(modelHint)} · ` : ''}${esc(subBurnTxt)}</span>
+            </button>
+          `;
+        }
 
         compactCols.innerHTML = `
           <div class="compact-col-left">
@@ -3163,6 +3526,7 @@
             ${alertsHtml}
             ${runwayCompactHtml}
             ${compactionCompactHtml}
+            ${compactSubagentsHtml}
           </div>
           ${orchCompactHtml}
           <div class="compact-col-right">
@@ -3295,6 +3659,11 @@
         if (tabSkillsBtn) {
           tabSkillsBtn.textContent = skillsArr.length > 0 ? `Skills (${skillsArr.length})` : 'Skills';
         }
+        const subTabObj = data.subagents || {};
+        const subTabTotal = Math.max(Array.isArray(subTabObj.items) ? subTabObj.items.length : 0, Number(subTabObj.total) || 0);
+        if (tabSubagentsBtn) {
+          tabSubagentsBtn.textContent = subTabTotal > 0 ? `Subagents (${subTabTotal})` : 'Subagents';
+        }
 
         const isEn = typeof uiLang === 'string' && uiLang === 'en';
         const missCauseEn = (s) => {
@@ -3380,6 +3749,12 @@
 
         if (activeTab === 'skills') {
           tabPanel.innerHTML = buildSkillsPanelHtml(data, isEn).html;
+          tabPanel.scrollTop = prevScroll;
+          return;
+        }
+
+        if (activeTab === 'subagents') {
+          tabPanel.innerHTML = buildSubagentsPanelHtml(data, isEn).html;
           tabPanel.scrollTop = prevScroll;
           return;
         }
@@ -3473,6 +3848,7 @@
         appView.hidden = false;
 
         applyViewMode();
+        renderLiveRunBadge(data);
         renderStatusCard(data);
         renderCompactView(data, !isNewSession);
         updateIdleIndicator();
@@ -3546,9 +3922,19 @@
         compactTabsBar.addEventListener('click', (ev) => {
           const btn = ev.target && ev.target.closest ? ev.target.closest('[data-compact-tab]') : null;
           if (!btn || !currentData) return;
-          const nextTab = btn.dataset.compactTab === 'skills' ? 'skills' : 'overview';
+          const rawTab = btn.dataset.compactTab;
+          const nextTab = rawTab === 'skills' ? 'skills' : (rawTab === 'subagents' ? 'subagents' : 'overview');
           if (compactTab === nextTab) return;
           compactTab = nextTab;
+          syncCompactTabUi(currentData, false);
+        });
+      }
+
+      if (compactCols) {
+        compactCols.addEventListener('click', (ev) => {
+          const trigger = ev.target && ev.target.closest ? ev.target.closest('[data-open-subagents]') : null;
+          if (!trigger || !currentData) return;
+          compactTab = 'subagents';
           syncCompactTabUi(currentData, false);
         });
       }
@@ -4053,6 +4439,7 @@
         if (!document.hidden) {
           load(false);
           updateIdleIndicator();
+          updateLiveSubagentTimers();
         }
       }, POLL_MS);
     })();

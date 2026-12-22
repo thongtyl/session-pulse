@@ -2,7 +2,7 @@
 // Reads active conversation transcript.jsonl on demand and scans up to 10 recent sessions
 // read-only for /api/history, caching parsed results by transcript + config mtimeMs:size (max 30 sessions).
 
-import { access, readFile, stat } from 'node:fs/promises';
+import { access, lstat, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,7 +10,10 @@ import { Response, SidecarApp } from 'sidecar_sdk';
 import {
   analyzeTranscriptFile,
   clampHistoryLimit,
-  fetchConversationTitle,
+  collectSubagentTree,
+  computeEffectiveRunState,
+  fetchChildConversations,
+  fetchConversationMeta,
   isValidConversationId,
   loadConfig,
   scanRecentSessions,
@@ -30,28 +33,112 @@ const BRAIN_SOURCES = [
 ];
 
 const MAX_CACHE_SIZE = 30;
-const TITLE_TTL_MS = 15_000;
+const MAX_SUBAGENT_CACHE_SIZE = 40;
+const LIVE_META_TTL_MS = 2_000;
+const SUBAGENT_LIST_TTL_MS = 2_000;
 const cache = new Map(); // conversationId -> { stamp, data }
 const titleCache = new Map(); // conversationId -> { title, fetchedAt }
+const metaCache = new Map(); // conversationId -> { meta, fetchedAt }
+const subagentListCache = new Map(); // parentId -> { children, fetchedAt }
+const subagentTranscriptCache = new Map(); // childId -> { stamp, data }
 
-async function getApiTitle(conversationId) {
+function lruSet(map, key, val, maxSize) {
+  map.delete(key);
+  map.set(key, val);
+  if (map.size > maxSize) {
+    map.delete(map.keys().next().value);
+  }
+}
+
+async function getLiveMeta(conversationId) {
   if (!process.env.ANTIGRAVITY_LS_ADDRESS || !process.env.ANTIGRAVITY_CSRF_TOKEN) {
     return null;
   }
   const now = Date.now();
-  const cached = titleCache.get(conversationId);
-  if (cached && now - cached.fetchedAt < TITLE_TTL_MS) {
-    titleCache.delete(conversationId);
-    titleCache.set(conversationId, cached);
-    return cached.title;
+  const cached = metaCache.get(conversationId);
+  if (cached && now - cached.fetchedAt < LIVE_META_TTL_MS) {
+    lruSet(metaCache, conversationId, cached, MAX_CACHE_SIZE);
+    return cached.meta;
   }
-  const title = await fetchConversationTitle(conversationId);
-  titleCache.delete(conversationId);
-  titleCache.set(conversationId, { title, fetchedAt: now });
-  if (titleCache.size > MAX_CACHE_SIZE) {
-    titleCache.delete(titleCache.keys().next().value);
+  const meta = await fetchConversationMeta(conversationId);
+  lruSet(metaCache, conversationId, { meta, fetchedAt: now }, MAX_CACHE_SIZE);
+  if (meta && meta.title) {
+    lruSet(titleCache, conversationId, { title: meta.title, fetchedAt: now }, MAX_CACHE_SIZE);
   }
-  return title;
+  return meta;
+}
+
+async function getCachedChildren(parentId) {
+  if (!process.env.ANTIGRAVITY_LS_ADDRESS || !process.env.ANTIGRAVITY_CSRF_TOKEN) {
+    return null;
+  }
+  const now = Date.now();
+  const cached = subagentListCache.get(parentId);
+  if (cached && now - cached.fetchedAt < SUBAGENT_LIST_TTL_MS) {
+    lruSet(subagentListCache, parentId, cached, MAX_SUBAGENT_CACHE_SIZE);
+    return cached.children;
+  }
+  const children = await fetchChildConversations(parentId);
+  lruSet(subagentListCache, parentId, { children, fetchedAt: now }, MAX_SUBAGENT_CACHE_SIZE);
+  return children;
+}
+
+async function readSubagentReport(childId, config, cStamp, aStamp) {
+  if (!isValidConversationId(childId)) return null;
+  const cleanId = childId.trim();
+  for (const src of BRAIN_SOURCES) {
+    const candidate = join(src.dir, cleanId, '.system_generated', 'logs', 'transcript.jsonl');
+    let st;
+    try {
+      st = await lstat(candidate);
+    } catch {
+      continue;
+    }
+    if (!st.isFile() || st.isSymbolicLink() || st.size === 0) continue;
+    const stamp = `${st.mtimeMs}:${st.size}|${cStamp}|${aStamp}`;
+    const cached = subagentTranscriptCache.get(cleanId);
+    if (cached && cached.stamp === stamp) {
+      lruSet(subagentTranscriptCache, cleanId, cached, MAX_SUBAGENT_CACHE_SIZE);
+      return cached.data;
+    }
+    try {
+      const report = await analyzeTranscriptFile(candidate, cleanId, config);
+      if (!report || !report.ok) return null;
+      lruSet(subagentTranscriptCache, cleanId, { stamp, data: report }, MAX_SUBAGENT_CACHE_SIZE);
+      return report;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function attachLiveFields(baseData, liveMeta, subagents, prefs) {
+  const parentBurn =
+    (Number(baseData?.totals?.uncached_input_tokens) || 0) +
+    (Number(baseData?.totals?.output_tokens) || 0);
+  const subBurn = Number(subagents?.total_burn_tokens) || 0;
+  const enrichedSubagents = {
+    ...subagents,
+    tree_burn_tokens: parentBurn + subBurn,
+  };
+  const effectiveRunState = computeEffectiveRunState(liveMeta?.run_state, enrichedSubagents);
+  const activeSubagents =
+    (Number(enrichedSubagents?.running_count) || 0) +
+    (Number(enrichedSubagents?.cancelling_count) || 0);
+  return {
+    ...applyTitle(baseData, liveMeta?.title || null),
+    live_state: {
+      available: Boolean(liveMeta),
+      run_state: liveMeta ? liveMeta.run_state : 'unknown',
+      effective_run_state: effectiveRunState,
+      active_subagents: activeSubagents,
+      update_time: liveMeta?.update_time || '',
+      parent_conversation_id: liveMeta?.parent_conversation_id || '',
+    },
+    subagents: enrichedSubagents,
+    preferences: prefs,
+  };
 }
 
 function applyTitle(baseData, apiTitle) {
@@ -112,16 +199,23 @@ async function getSessionReport(conversationId) {
 
   const cached = cache.get(cleanId);
   if (cached && cached.stamp === stamp) {
-    // Refresh insertion order for LRU eviction
-    cache.delete(cleanId);
-    cache.set(cleanId, cached);
-    const apiTitle = await getApiTitle(cleanId);
-    return { ...applyTitle(cached.data, apiTitle), preferences: prefsRes.preferences };
+    // Refresh insertion order for LRU eviction, but always refresh live state & subagents.
+    lruSet(cache, cleanId, cached, MAX_CACHE_SIZE);
+    const [config, liveMeta] = await Promise.all([
+      loadConfig(CONFIG_PATH),
+      getLiveMeta(cleanId),
+    ]);
+    const subagents = await collectSubagentTree(cleanId, {
+      fetchChildren: getCachedChildren,
+      readChildReport: (childId) => readSubagentReport(childId, config, cStamp, aStamp),
+      parentInvocations: cached.data.subagent_invocations || [],
+    });
+    return attachLiveFields(cached.data, liveMeta, subagents, prefsRes.preferences);
   }
 
-  const [config, apiTitle] = await Promise.all([
+  const [config, liveMeta] = await Promise.all([
     loadConfig(CONFIG_PATH),
-    getApiTitle(cleanId),
+    getLiveMeta(cleanId),
   ]);
   const report = await analyzeTranscriptFile(found.path, cleanId, config);
   if (!report.ok) {
@@ -134,12 +228,13 @@ async function getSessionReport(conversationId) {
     updated_at: new Date().toISOString(),
   };
 
-  cache.delete(cleanId);
-  cache.set(cleanId, { stamp, data });
-  if (cache.size > MAX_CACHE_SIZE) {
-    cache.delete(cache.keys().next().value);
-  }
-  return { ...applyTitle(data, apiTitle), preferences: prefsRes.preferences };
+  lruSet(cache, cleanId, { stamp, data }, MAX_CACHE_SIZE);
+  const subagents = await collectSubagentTree(cleanId, {
+    fetchChildren: getCachedChildren,
+    readChildReport: (childId) => readSubagentReport(childId, config, cStamp, aStamp),
+    parentInvocations: data.subagent_invocations || [],
+  });
+  return attachLiveFields(data, liveMeta, subagents, prefsRes.preferences);
 }
 
 async function getHistoryReport(rawLimit, currentConversationId) {
