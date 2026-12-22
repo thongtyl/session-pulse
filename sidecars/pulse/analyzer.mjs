@@ -732,9 +732,188 @@ function analyzeTokenTrend(tokenSteps) {
   };
 }
 
+function hasExitPlanModeCall(toolCalls) {
+  if (!Array.isArray(toolCalls)) return false;
+  for (const tc of toolCalls) {
+    if (tc && typeof tc === 'object') {
+      const rawName = tc.name || tc.tool_name || tc.function?.name;
+      if (String(rawName || '').trim().toLowerCase() === 'exit_plan_mode') return true;
+    } else if (typeof tc === 'string' && tc.trim().toLowerCase() === 'exit_plan_mode') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isPlanReviewStep(step) {
+  if (!step || typeof step !== 'object') return false;
+  if (typeof step.content !== 'string') return false;
+  const src = String(step.source || '').trim().toUpperCase();
+  const typ = String(step.type || '').trim().toUpperCase();
+  if (src === 'USER_EXPLICIT' || src === 'MODEL') return false;
+  if (typ === 'PLANNER_RESPONSE' || typ === 'CHECKPOINT' || typ === 'GENERIC') return false;
+  if (typ !== 'USER_INPUT' && typ !== 'SYSTEM_MESSAGE' && src !== 'SYSTEM') return false;
+  if (/<USER_REQUEST>/i.test(step.content)) return false;
+  return /^\[plan review\]/i.test(step.content.trim());
+}
+
+function createRoleAccumulator(role) {
+  return {
+    role,
+    lastModel: '',
+    models: new Set(),
+    steps: 0,
+    meteredSteps: 0,
+    unmeteredSteps: 0,
+    toolCalls: 0,
+    currentContext: 0,
+    peakContext: 0,
+    inputTokens: 0,
+    uncachedInputTokens: 0,
+    cachedTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+  };
+}
+
+function finalizeRoleSummary(acc, totalBurnTokens, totalAllTokens, fallbackModel, contextWindows) {
+  const burnTokens = acc.uncachedInputTokens + acc.outputTokens;
+  const cacheHitPct = acc.inputTokens > 0 ? Math.round((acc.cachedTokens / acc.inputTokens) * 1000) / 10 : 0;
+  const burnSharePct = totalBurnTokens > 0 ? Math.round((burnTokens / totalBurnTokens) * 1000) / 10 : 0;
+  const tokenSharePct = totalAllTokens > 0 ? Math.round((acc.totalTokens / totalAllTokens) * 1000) / 10 : 0;
+  const resolvedModel = acc.lastModel || fallbackModel || 'unknown';
+  return {
+    role: acc.role,
+    model: resolvedModel,
+    models: Array.from(acc.models),
+    context_window: resolveContextWindow(resolvedModel, contextWindows),
+    steps: acc.steps,
+    metered_steps: acc.meteredSteps,
+    unmetered_steps: acc.unmeteredSteps,
+    tool_calls: acc.toolCalls,
+    current_context: acc.currentContext,
+    peak_context: acc.peakContext,
+    input_tokens: acc.inputTokens,
+    uncached_input_tokens: acc.uncachedInputTokens,
+    cached_tokens: acc.cachedTokens,
+    output_tokens: acc.outputTokens,
+    total_tokens: acc.totalTokens,
+    burn_tokens: burnTokens,
+    cache_hit_pct: cacheHitPct,
+    burn_share_pct: burnSharePct,
+    token_share_pct: tokenSharePct,
+  };
+}
+
+function computeContextRunway(
+  tokenSteps,
+  currentContext,
+  perfWarn,
+  perfCrit,
+  compactionPending,
+  lastCompactionStepIdx,
+  firstMeteredStepIdx,
+) {
+  const tokensToWarn = Math.max(0, perfWarn - currentContext);
+  const tokensToCrit = Math.max(0, perfCrit - currentContext);
+  if (compactionPending) {
+    return {
+      status: 'insufficient',
+      avg_growth_per_turn: 0,
+      sample_turns: 0,
+      tokens_to_warn: tokensToWarn,
+      tokens_to_crit: tokensToCrit,
+      turns_to_warn: null,
+      turns_to_crit: null,
+    };
+  }
+
+  const byTurn = new Map();
+  const turnOrder = [];
+  for (const s of tokenSteps) {
+    if (!s.has_usage || s.input_tokens <= 0) continue;
+    if (s.step_index <= lastCompactionStepIdx) continue;
+    if (s.step_index === firstMeteredStepIdx) continue;
+    if (s.after_compaction) continue;
+    if (!Number.isInteger(s.turn_index) || s.turn_index <= 0) continue;
+    if (!byTurn.has(s.turn_index)) {
+      byTurn.set(s.turn_index, 0);
+      turnOrder.push(s.turn_index);
+    }
+    byTurn.set(s.turn_index, byTurn.get(s.turn_index) + (Number(s.delta_context) || 0));
+  }
+
+  const turnDeltas = turnOrder.map((ti) => byTurn.get(ti));
+  const recent = turnDeltas.slice(-3);
+  if (recent.length === 0) {
+    return {
+      status: 'insufficient',
+      avg_growth_per_turn: 0,
+      sample_turns: 0,
+      tokens_to_warn: tokensToWarn,
+      tokens_to_crit: tokensToCrit,
+      turns_to_warn: null,
+      turns_to_crit: null,
+    };
+  }
+
+  const avg = Math.round(recent.reduce((a, b) => a + b, 0) / recent.length);
+  if (avg <= 0) {
+    return {
+      status: 'stable',
+      avg_growth_per_turn: avg,
+      sample_turns: recent.length,
+      tokens_to_warn: tokensToWarn,
+      tokens_to_crit: tokensToCrit,
+      turns_to_warn: null,
+      turns_to_crit: null,
+    };
+  }
+
+  const turnsToWarn = currentContext >= perfWarn ? 0 : Math.ceil((perfWarn - currentContext) / avg);
+  const turnsToCrit = currentContext >= perfCrit ? 0 : Math.ceil((perfCrit - currentContext) / avg);
+  const status = currentContext >= perfCrit ? 'overloaded' : currentContext >= perfWarn ? 'warn_reached' : 'projected';
+  return {
+    status,
+    avg_growth_per_turn: avg,
+    sample_turns: recent.length,
+    tokens_to_warn: tokensToWarn,
+    tokens_to_crit: tokensToCrit,
+    turns_to_warn: turnsToWarn,
+    turns_to_crit: turnsToCrit,
+  };
+}
+
 export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFIG) {
   const cfg = normalizeConfig(config);
   const lines = String(rawText ?? '').split(/\r?\n/);
+
+  const parsedSteps = [];
+  for (let lineNo = 0; lineNo < lines.length; lineNo++) {
+    const rawLine = lines[lineNo].trim();
+    if (!rawLine) continue;
+    let step;
+    try {
+      step = JSON.parse(rawLine);
+    } catch {
+      continue;
+    }
+    if (!step || typeof step !== 'object' || Array.isArray(step)) continue;
+    parsedSteps.push({ step, lineNo });
+  }
+
+  let firstExitPlanPos = -1;
+  let firstPlanReviewPos = -1;
+  for (let i = 0; i < parsedSteps.length; i++) {
+    const s = parsedSteps[i].step;
+    if (firstExitPlanPos === -1 && hasExitPlanModeCall(s.tool_calls)) firstExitPlanPos = i;
+    if (firstPlanReviewPos === -1 && isPlanReviewStep(s)) firstPlanReviewPos = i;
+  }
+  const orchestratorDetected = firstExitPlanPos !== -1 || firstPlanReviewPos !== -1;
+  let currentPhase =
+    firstPlanReviewPos !== -1 && (firstExitPlanPos === -1 || firstPlanReviewPos < firstExitPlanPos)
+      ? 'executor'
+      : 'planner';
 
   let title = '';
   let lastPrompt = '';
@@ -759,6 +938,19 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
   let compactionCount = 0;
   let compactionPending = false;
   let lastCompaction = null;
+  let firstBaseContext = 0;
+  let firstMeteredStepIdx = -1;
+  let lastCompletedCompactionStepIdx = -1;
+  let lastModelPhase = '';
+  let handoffCount = 0;
+
+  const lastModelByRole = { planner: '', executor: '' };
+  const prevContextStepByRole = { planner: null, executor: null };
+  const roleAcc = {
+    planner: createRoleAccumulator('planner'),
+    executor: createRoleAccumulator('executor'),
+  };
+  const compactions = [];
 
   const modelsMap = new Map();
   const toolsMap = new Map();
@@ -769,17 +961,8 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
   const modelSteps = [];
   const cacheMissEvents = [];
 
-  for (let lineNo = 0; lineNo < lines.length; lineNo++) {
-    const rawLine = lines[lineNo].trim();
-    if (!rawLine) continue;
-
-    let step;
-    try {
-      step = JSON.parse(rawLine);
-    } catch {
-      continue;
-    }
-    if (!step || typeof step !== 'object' || Array.isArray(step)) continue;
+  for (let i = 0; i < parsedSteps.length; i++) {
+    const { step, lineNo } = parsedSteps[i];
 
     const stepIdx = Number.isInteger(step.step_index) ? step.step_index : lineNo;
     const stepType = String(step.type || '');
@@ -794,11 +977,6 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
 
     if (statusStr === 'ERROR' || errText) errorCount += 1;
 
-    const isCheckpoint = stepType.toUpperCase() === 'CHECKPOINT';
-    const rawModel = String(step.model || '').trim();
-    if (rawModel && !isCheckpoint) lastModel = rawModel;
-    const modelUsed = (!isCheckpoint && rawModel) || lastModel || 'unknown';
-
     const stepMs = parseIsoMs(step.created_at);
     const tsSec = stepMs !== null ? Math.floor(stepMs / 1000) : 0;
     if (tsSec > 0) {
@@ -812,6 +990,55 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
       if (diff > 0 && diff <= 600_000) durationMs = diff;
     }
     if (stepMs !== null) prevMs = stepMs;
+
+    if (isPlanReviewStep(step)) {
+      currentPhase = 'planner';
+      steps.push({
+        step_index: stepIdx,
+        turn_index: userTurnCount,
+        timestamp: tsSec,
+        type: stepType,
+        status: statusStr,
+        model: lastModelByRole.planner || lastModel || 'unknown',
+        role: 'planner',
+        orchestrator_handoff: false,
+        handoff_from_role: '',
+        has_usage: false,
+        input_tokens: 0,
+        uncached_input_tokens: 0,
+        cached_tokens: 0,
+        output_tokens: 0,
+        total_tokens: 0,
+        delta_context: 0,
+        cache_hit_rate: 0,
+        duration_ms: durationMs,
+        idle_gap_seconds: 0,
+        model_switched: false,
+        prev_model: '',
+        cache_miss: false,
+        cache_miss_cause: '',
+        cache_miss_label: '',
+        cum_tokens: cumTokens,
+        tool_details: [],
+        preview: '[plan review]',
+        error: errText ? truncate(errText, 240) : '',
+      });
+      continue;
+    }
+
+    if (stepType === 'USER_INPUT' && orchestratorDetected && currentPhase === 'executor') {
+      currentPhase = 'planner';
+    }
+
+    const isCheckpoint = stepType.toUpperCase() === 'CHECKPOINT';
+    const rawModel = String(step.model || '').trim();
+    if (rawModel && !isCheckpoint) {
+      lastModel = rawModel;
+      if (orchestratorDetected) lastModelByRole[currentPhase] = rawModel;
+    }
+    const modelUsed =
+      (!isCheckpoint && rawModel) ||
+      (orchestratorDetected ? lastModelByRole[currentPhase] || 'unknown' : lastModel || 'unknown');
 
     const toolDetails = extractToolDetails(step.tool_calls);
     if (toolDetails.length > 0) {
@@ -901,6 +1128,22 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
           pre_compact_context: preCompactCtx,
           summary_output_tokens: outTok,
         };
+        if (compactions.length > 0 && compactions[compactions.length - 1].pending) {
+          compactions[compactions.length - 1].pending = false;
+        }
+        compactions.push({
+          index: compactions.length + 1,
+          step_index: stepIdx,
+          timestamp: tsSec,
+          pre_context: preCompactCtx,
+          post_context: null,
+          estimated_post_context: Math.max(0, firstBaseContext + outTok),
+          summary_output_tokens: outTok,
+          saved_tokens: null,
+          saved_pct: null,
+          pending: true,
+        });
+        lastCompletedCompactionStepIdx = stepIdx;
         if (tsSec > lastTokenTs) lastTokenTs = tsSec;
       }
       steps.push({
@@ -910,6 +1153,9 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
         type: stepType,
         status: statusStr,
         model: modelUsed,
+        role: orchestratorDetected ? currentPhase : '',
+        orchestrator_handoff: false,
+        handoff_from_role: '',
         has_usage: false,
         input_tokens: 0,
         uncached_input_tokens: 0,
@@ -936,8 +1182,19 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
     let deltaCtx = 0;
     let justCompacted = false;
     if (totalIn > 0) {
+      if (firstBaseContext === 0) {
+        firstBaseContext = totalIn;
+        firstMeteredStepIdx = stepIdx;
+      }
       justCompacted = compactionPending;
       compactionPending = false;
+      if (justCompacted && compactions.length > 0) {
+        const latest = compactions[compactions.length - 1];
+        latest.post_context = totalIn;
+        latest.pending = false;
+        latest.saved_tokens = Math.max(0, latest.pre_context - totalIn);
+        latest.saved_pct = latest.pre_context > 0 ? Math.round((latest.saved_tokens / latest.pre_context) * 1000) / 10 : 0;
+      }
       deltaCtx = prevCtx > 0 ? totalIn - prevCtx : totalIn;
       prevCtx = totalIn;
       if (totalIn > peakCtx) peakCtx = totalIn;
@@ -953,6 +1210,9 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
     }
 
     const isModelStep = totalTok > 0 || stepType === 'PLANNER_RESPONSE';
+    const stepRole = orchestratorDetected ? currentPhase : '';
+    let isPhaseHandoff = false;
+    let handoffFromRole = '';
     if (isModelStep) {
       let m = modelsMap.get(modelUsed);
       if (!m) {
@@ -980,6 +1240,36 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
         m.unmetered_steps += 1;
       }
 
+      if (orchestratorDetected) {
+        if (lastModelPhase && lastModelPhase !== stepRole) {
+          isPhaseHandoff = true;
+          handoffFromRole = lastModelPhase;
+          handoffCount += 1;
+        }
+        const acc = roleAcc[stepRole];
+        acc.steps += 1;
+        acc.toolCalls += toolDetails.length;
+        if (modelUsed && modelUsed !== 'unknown') {
+          acc.lastModel = modelUsed;
+          acc.models.add(modelUsed);
+        }
+        if (totalTok > 0) {
+          acc.meteredSteps += 1;
+          acc.inputTokens += totalIn;
+          acc.uncachedInputTokens += uncachedIn;
+          acc.cachedTokens += cachedIn;
+          acc.outputTokens += outTok;
+          acc.totalTokens += totalTok;
+          if (totalIn > 0) {
+            acc.currentContext = totalIn;
+            if (totalIn > acc.peakContext) acc.peakContext = totalIn;
+          }
+        } else {
+          acc.unmeteredSteps += 1;
+        }
+        lastModelPhase = stepRole;
+      }
+
       const turn = turnsMap.get(userTurnCount);
       if (turn) {
         turn.step_count += 1;
@@ -1002,19 +1292,20 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
     let cacheMissLabel = '';
 
     if (totalIn > 0) {
-      if (prevContextStep) {
-        if (tsSec > 0 && prevContextStep.timestamp > 0 && tsSec > prevContextStep.timestamp) {
-          idleGapSeconds = tsSec - prevContextStep.timestamp;
+      const refPrev = orchestratorDetected ? prevContextStepByRole[currentPhase] : prevContextStep;
+      if (refPrev) {
+        if (tsSec > 0 && refPrev.timestamp > 0 && tsSec > refPrev.timestamp) {
+          idleGapSeconds = tsSec - refPrev.timestamp;
         }
         if (
-          prevContextStep.model &&
+          refPrev.model &&
           modelUsed &&
-          prevContextStep.model !== 'unknown' &&
+          refPrev.model !== 'unknown' &&
           modelUsed !== 'unknown' &&
-          prevContextStep.model !== modelUsed
+          refPrev.model !== modelUsed
         ) {
           modelSwitched = true;
-          prevModelName = prevContextStep.model;
+          prevModelName = refPrev.model;
           modelSwitchCount += 1;
         }
         if (totalIn > 30_000 && cachedIn < 0.2 * totalIn) {
@@ -1022,7 +1313,7 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
           if (modelSwitched) {
             cacheMissCause = 'model_switch';
             cacheMissLabel = `Đổi model (${prevModelName} → ${modelUsed})`;
-          } else if (justCompacted || totalIn < prevContextStep.input_tokens * 0.65) {
+          } else if (justCompacted || totalIn < refPrev.input_tokens * 0.65) {
             cacheMissCause = 'context_reset';
             cacheMissLabel = 'Sau /compact hoặc cắt ngữ cảnh';
           } else if (idleGapSeconds >= 300) {
@@ -1052,7 +1343,11 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
         timestamp: tsSec,
         model: modelUsed,
         input_tokens: totalIn,
+        role: stepRole,
       };
+      if (orchestratorDetected) {
+        prevContextStepByRole[currentPhase] = prevContextStep;
+      }
     }
 
     const stepObj = {
@@ -1062,6 +1357,9 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
       type: stepType,
       status: statusStr,
       model: modelUsed,
+      role: stepRole,
+      orchestrator_handoff: isPhaseHandoff,
+      handoff_from_role: handoffFromRole,
       has_usage: totalTok > 0,
       input_tokens: totalIn,
       uncached_input_tokens: uncachedIn,
@@ -1087,6 +1385,10 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
     steps.push(stepObj);
     if (totalTok > 0) tokenSteps.push(stepObj);
     if (isModelStep) modelSteps.push(stepObj);
+
+    if (orchestratorDetected && hasExitPlanModeCall(step.tool_calls)) {
+      currentPhase = 'executor';
+    }
   }
 
   const totalInAll = totalUncachedIn + totalCachedIn;
@@ -1101,6 +1403,37 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
   const contextWindow = resolveContextWindow(activeModel, cfg.contextWindows);
   const effectivePerfCrit = Math.min(cfg.perfCrit, Math.round(contextWindow * 0.9));
   const effectivePerfWarn = Math.min(cfg.perfWarn, effectivePerfCrit);
+
+  const plannerBurn = roleAcc.planner.uncachedInputTokens + roleAcc.planner.outputTokens;
+  const executorBurn = roleAcc.executor.uncachedInputTokens + roleAcc.executor.outputTokens;
+  const totalRoleBurn = plannerBurn + executorBurn;
+  const orchestrator = orchestratorDetected
+    ? {
+        enabled: true,
+        active_phase: currentPhase,
+        handoff_count: handoffCount,
+        planner: finalizeRoleSummary(
+          roleAcc.planner,
+          totalRoleBurn,
+          totalAll,
+          roleAcc.planner.lastModel || 'unknown',
+          cfg.contextWindows,
+        ),
+        executor: finalizeRoleSummary(
+          roleAcc.executor,
+          totalRoleBurn,
+          totalAll,
+          roleAcc.executor.lastModel || 'unknown',
+          cfg.contextWindows,
+        ),
+      }
+    : {
+        enabled: false,
+        active_phase: '',
+        handoff_count: 0,
+        planner: null,
+        executor: null,
+      };
 
   const toolsList = Array.from(toolsMap.entries())
     .map(([name, count]) => ({ name, count }))
@@ -1144,6 +1477,15 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
     compactionPending ? { pending: true, ...(lastCompaction || {}) } : null,
   );
   const tokenTrend = analyzeTokenTrend(tokenSteps);
+  const runway = computeContextRunway(
+    tokenSteps,
+    optimum.current_context,
+    effectivePerfWarn,
+    effectivePerfCrit,
+    compactionPending,
+    lastCompletedCompactionStepIdx,
+    firstMeteredStepIdx,
+  );
 
   return {
     ok: true,
@@ -1163,6 +1505,9 @@ export function analyzeTranscriptText(rawText, sessionId, config = DEFAULT_CONFI
     compaction_pending: compactionPending,
     compaction_count: compactionCount,
     last_compaction: lastCompaction,
+    compactions,
+    orchestrator,
+    runway,
     first_timestamp: firstTs,
     last_timestamp: lastTs,
     last_step_timestamp: lastTokenTs || lastTs,

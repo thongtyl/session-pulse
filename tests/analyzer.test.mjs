@@ -4338,3 +4338,798 @@ test('GC-CS1, GC-CS2 & FM-CS (Compact Skills Tab + Voice UI Badges + Poll/Scroll
     activeTimers.forEach((id) => clearTimeout(id));
   }
 });
+
+// ============================================================================
+// Slice 1 (Orchestrator Planner vs Executor, Runway, Compactions, Alignment)
+// ============================================================================
+
+test('GC-O1: Orchestrator phase machine splits Planner vs Executor, tracks handoffs, and preserves user turns/title', () => {
+  const lines = [
+    {
+      step_index: 0,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: '2026-12-21T15:00:00Z',
+      content: '<USER_REQUEST>\nBuild feature X\n</USER_REQUEST>',
+    },
+    {
+      step_index: 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-21T15:00:05Z',
+      model: 'gemini-4-neon-xhigh',
+      input_tokens: 20_000,
+      cache_read_tokens: 0,
+      output_tokens: 1_000,
+      tool_calls: [{ name: 'read_file', args: { Path: 'a.mjs' } }],
+    },
+    {
+      step_index: 2,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-21T15:00:20Z',
+      model: 'gemini-4-neon-xhigh',
+      input_tokens: 5_000,
+      cache_read_tokens: 20_000,
+      output_tokens: 2_000,
+      tool_calls: [{ name: 'exit_plan_mode', args: { plan: 'Step 1...' } }],
+    },
+    {
+      step_index: 3,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-21T15:00:25Z',
+      model: 'gemini-4-hydrogen-high',
+      input_tokens: 27_000,
+      cache_read_tokens: 0,
+      output_tokens: 500,
+      tool_calls: [{ name: 'edit_file', args: { Path: 'a.mjs' } }],
+    },
+    {
+      step_index: 4,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-21T15:00:35Z',
+      model: 'gemini-4-hydrogen-high',
+      input_tokens: 3_000,
+      cache_read_tokens: 27_000,
+      output_tokens: 400,
+      tool_calls: [{ name: 'run_command', args: { toolSummary: 'Run tests' } }],
+    },
+    {
+      step_index: 5,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-21T15:00:45Z',
+      model: 'gemini-4-hydrogen-high',
+      input_tokens: 2_000,
+      cache_read_tokens: 30_000,
+      output_tokens: 300,
+    },
+    {
+      step_index: 6,
+      source: 'SYSTEM',
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: '2026-12-21T15:00:50Z',
+      content: '[plan review]\nDone executing step 1.',
+    },
+    {
+      step_index: 7,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-21T15:00:55Z',
+      model: 'gemini-4-neon-xhigh',
+      input_tokens: 8_000,
+      cache_read_tokens: 25_000,
+      output_tokens: 600,
+    },
+  ];
+
+  const report = analyzeTranscriptText(lines.map((l) => JSON.stringify(l)).join('\n'), VALID_UUID);
+  assert.equal(report.ok, true);
+  assert.equal(report.user_turn_count, 1, '[plan review] must not inflate user_turn_count');
+  assert.equal(report.title, 'Build feature X');
+
+  assert.equal(report.orchestrator.enabled, true);
+  assert.equal(report.orchestrator.active_phase, 'planner');
+  assert.equal(report.orchestrator.handoff_count, 2);
+
+  // Planner: steps 1, 2, 7
+  const p = report.orchestrator.planner;
+  assert.equal(p.steps, 3);
+  assert.equal(p.model, 'gemini-4-neon-xhigh');
+  assert.equal(p.input_tokens, 20_000 + 25_000 + 33_000);
+  assert.equal(p.uncached_input_tokens, 33_000);
+  assert.equal(p.cached_tokens, 45_000);
+  assert.equal(p.output_tokens, 3_600);
+  assert.equal(p.burn_tokens, 36_600);
+  assert.equal(p.peak_context, 33_000);
+  assert.equal(p.current_context, 33_000);
+  assert.equal(p.cache_hit_pct, Math.round((45_000 / 78_000) * 1000) / 10);
+
+  // Executor: steps 3, 4, 5
+  const e = report.orchestrator.executor;
+  assert.equal(e.steps, 3);
+  assert.equal(e.model, 'gemini-4-hydrogen-high');
+  assert.equal(e.input_tokens, 27_000 + 30_000 + 32_000);
+  assert.equal(e.uncached_input_tokens, 32_000);
+  assert.equal(e.cached_tokens, 57_000);
+  assert.equal(e.output_tokens, 1_200);
+  assert.equal(e.burn_tokens, 33_200);
+  assert.equal(e.peak_context, 32_000);
+  assert.equal(e.current_context, 32_000);
+  assert.equal(e.cache_hit_pct, Math.round((57_000 / 89_000) * 1000) / 10);
+
+  assert.ok(Math.abs((p.burn_share_pct + e.burn_share_pct) - 100) <= 0.2, 'burn_share_pct should sum to ~100%');
+
+  const stepByIdx = new Map(report.steps.map((s) => [s.step_index, s]));
+  assert.equal(stepByIdx.get(1).role, 'planner');
+  assert.equal(stepByIdx.get(1).orchestrator_handoff, false);
+  assert.equal(stepByIdx.get(2).role, 'planner');
+  assert.equal(stepByIdx.get(3).role, 'executor');
+  assert.equal(stepByIdx.get(3).orchestrator_handoff, true);
+  assert.equal(stepByIdx.get(4).role, 'executor');
+  assert.equal(stepByIdx.get(4).orchestrator_handoff, false);
+  assert.equal(stepByIdx.get(7).role, 'planner');
+  assert.equal(stepByIdx.get(7).orchestrator_handoff, true);
+
+  // Live mid-execution: ends right after exit_plan_mode before Executor emits
+  const midLines = lines.slice(0, 3);
+  const midReport = analyzeTranscriptText(midLines.map((l) => JSON.stringify(l)).join('\n'), VALID_UUID);
+  assert.equal(midReport.orchestrator.enabled, true);
+  assert.equal(midReport.orchestrator.active_phase, 'executor');
+});
+
+test('GC-O2: per-role cache attribution prevents false model_switch penalties across Orchestrator handoffs', () => {
+  const lines = [
+    {
+      step_index: 0,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      created_at: '2026-12-21T15:00:00Z',
+      content: '<USER_REQUEST>Plan and execute</USER_REQUEST>',
+    },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-21T15:00:05Z',
+      model: 'gemini-4-neon-xhigh',
+      input_tokens: 80_000,
+      cache_read_tokens: 0,
+      output_tokens: 1_500,
+      tool_calls: [{ name: 'exit_plan_mode', args: { plan: 'Go' } }],
+    },
+    {
+      step_index: 2,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-21T15:00:10Z',
+      model: 'gemini-4-hydrogen-high',
+      input_tokens: 82_000,
+      cache_read_tokens: 0,
+      output_tokens: 400,
+    },
+    {
+      step_index: 3,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-21T15:00:20Z',
+      model: 'gemini-4-hydrogen-high',
+      input_tokens: 4_000,
+      cache_read_tokens: 81_000,
+      output_tokens: 400,
+    },
+    {
+      step_index: 4,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-21T15:00:30Z',
+      model: 'gemini-4-hydrogen-high',
+      input_tokens: 4_000,
+      cache_read_tokens: 84_000,
+      output_tokens: 300,
+    },
+    {
+      step_index: 5,
+      source: 'SYSTEM',
+      type: 'USER_INPUT',
+      created_at: '2026-12-21T15:00:35Z',
+      content: '[plan review]\nReady for review',
+    },
+    {
+      step_index: 6,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-21T15:00:40Z',
+      model: 'gemini-4-neon-xhigh',
+      input_tokens: 7_000,
+      cache_read_tokens: 85_000,
+      output_tokens: 800,
+    },
+  ];
+  const report = analyzeTranscriptText(lines.map((l) => JSON.stringify(l)).join('\n'), VALID_UUID);
+  assert.equal(report.model_switch_count, 0);
+  assert.equal(report.cache_miss_count, 0);
+  assert.equal(report.cache_miss_events.length, 0);
+  assert.ok(report.optimum.score >= 70, `Expected healthy score >= 70, got ${report.optimum.score}`);
+  assert.equal(report.orchestrator.planner.cache_hit_pct, Math.round((85_000 / 172_000) * 1000) / 10);
+  assert.equal(report.orchestrator.executor.cache_hit_pct, Math.round((165_000 / 255_000) * 1000) / 10);
+
+  // Genuine idle_timeout INSIDE Planner role is still caught
+  const idleLines = [
+    ...lines,
+    {
+      step_index: 7,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      created_at: '2026-12-21T15:10:00Z',
+      content: '<USER_REQUEST>Next step after break</USER_REQUEST>',
+    },
+    {
+      step_index: 8,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-21T15:10:05Z',
+      model: 'gemini-4-neon-xhigh',
+      input_tokens: 93_000,
+      cache_read_tokens: 0,
+      output_tokens: 500,
+    },
+  ];
+  const idleReport = analyzeTranscriptText(idleLines.map((l) => JSON.stringify(l)).join('\n'), VALID_UUID);
+  assert.equal(idleReport.cache_miss_count, 1);
+  assert.equal(idleReport.cache_miss_events[0].cause, 'idle_timeout');
+  assert.equal(idleReport.model_switch_count, 0);
+
+  // Genuine model switch INSIDE Planner role is still caught
+  const switchLines = [
+    ...lines,
+    {
+      step_index: 7,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      created_at: '2026-12-21T15:01:00Z',
+      content: '<USER_REQUEST>Switch planner model</USER_REQUEST>',
+    },
+    {
+      step_index: 8,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-21T15:01:05Z',
+      model: 'gemini-4-carbon-high',
+      input_tokens: 93_000,
+      cache_read_tokens: 0,
+      output_tokens: 500,
+    },
+  ];
+  const switchReport = analyzeTranscriptText(switchLines.map((l) => JSON.stringify(l)).join('\n'), VALID_UUID);
+  assert.equal(switchReport.model_switch_count, 1);
+  assert.equal(switchReport.cache_miss_count, 1);
+  assert.equal(switchReport.cache_miss_events[0].cause, 'model_switch');
+});
+
+test('GC-O3 & FM-O3: single-model session and normal user prompt mentioning [plan review] keep orchestrator disabled', () => {
+  const lines = [
+    {
+      step_index: 0,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      created_at: '2026-12-21T15:00:00Z',
+      content: '<USER_REQUEST>\nWhy does [plan review] appear in docs?\n</USER_REQUEST>',
+    },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-21T15:00:05Z',
+      model: 'gemini-4-neon-xhigh',
+      input_tokens: 30_000,
+      cache_read_tokens: 0,
+      output_tokens: 400,
+    },
+    {
+      step_index: 2,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      created_at: '2026-12-21T15:00:20Z',
+      content: '[plan review] literally at start but from USER_EXPLICIT',
+    },
+    {
+      step_index: 3,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-21T15:00:25Z',
+      model: 'gemini-4-neon-xhigh',
+      input_tokens: 2_000,
+      cache_read_tokens: 30_000,
+      output_tokens: 300,
+    },
+  ];
+  const report = analyzeTranscriptText(lines.map((l) => JSON.stringify(l)).join('\n'), VALID_UUID);
+  assert.equal(report.orchestrator.enabled, false);
+  assert.equal(report.orchestrator.active_phase, '');
+  assert.equal(report.orchestrator.handoff_count, 0);
+  assert.equal(report.user_turn_count, 2);
+});
+
+test('GC-O4: Context Runway computes turns to warn/crit, handles stable/shrinking, and compaction pending', () => {
+  const buildTurns = (deltas) => {
+    const out = [];
+    let ctx = 0;
+    let idx = 0;
+    deltas.forEach((d, ti) => {
+      out.push({
+        step_index: idx++,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        created_at: `2026-12-21T15:0${ti}:00Z`,
+        content: `<USER_REQUEST>Turn ${ti + 1}</USER_REQUEST>`,
+      });
+      const prev = ctx;
+      ctx = Math.max(1_000, ctx + d);
+      out.push({
+        step_index: idx++,
+        type: 'PLANNER_RESPONSE',
+        created_at: `2026-12-21T15:0${ti}:05Z`,
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: prev === 0 ? ctx : Math.max(0, ctx - prev),
+        cache_read_tokens: prev === 0 ? 0 : Math.min(prev, ctx),
+        output_tokens: 300,
+      });
+    });
+    return out;
+  };
+
+  // Base Step 1 = 50K, then 4 turns of +15K each -> current_context = 110K
+  const growLines = buildTurns([50_000, 15_000, 15_000, 15_000, 15_000]);
+  const growReport = analyzeTranscriptText(growLines.map((l) => JSON.stringify(l)).join('\n'), VALID_UUID);
+  assert.equal(growReport.totals.current_context, 110_000);
+  assert.equal(growReport.runway.status, 'projected');
+  assert.equal(growReport.runway.avg_growth_per_turn, 15_000);
+  assert.equal(growReport.runway.sample_turns, 3);
+  assert.equal(growReport.runway.turns_to_warn, 3);
+  assert.equal(growReport.runway.turns_to_crit, 13);
+
+  // Flat/shrinking -> stable, null turns
+  const flatLines = [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-21T15:00:00Z', content: '<USER_REQUEST>T1</USER_REQUEST>' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-21T15:00:05Z', model: 'gemini-4-neon-xhigh', input_tokens: 80_000, cache_read_tokens: 0, output_tokens: 200 },
+    { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-21T15:01:00Z', content: '<USER_REQUEST>T2</USER_REQUEST>' },
+    { step_index: 3, type: 'PLANNER_RESPONSE', created_at: '2026-12-21T15:01:05Z', model: 'gemini-4-neon-xhigh', input_tokens: 0, cache_read_tokens: 78_000, output_tokens: 200 },
+  ];
+  const flatReport = analyzeTranscriptText(flatLines.map((l) => JSON.stringify(l)).join('\n'), VALID_UUID);
+  assert.equal(flatReport.runway.status, 'stable');
+  assert.equal(flatReport.runway.turns_to_warn, null);
+  assert.equal(flatReport.runway.turns_to_crit, null);
+
+  // Pending compaction -> insufficient, null turns
+  const pendingLines = [
+    ...growLines,
+    { step_index: 20, type: 'CHECKPOINT', status: 'DONE', created_at: '2026-12-21T15:10:00Z', output_tokens: 2_500 },
+  ];
+  const pendingReport = analyzeTranscriptText(pendingLines.map((l) => JSON.stringify(l)).join('\n'), VALID_UUID);
+  assert.equal(pendingReport.runway.status, 'insufficient');
+  assert.equal(pendingReport.runway.turns_to_warn, null);
+  assert.equal(pendingReport.runway.turns_to_crit, null);
+});
+
+test('GC-O5 & FM-O5: compaction history records multiple checkpoints, pending EOF, and preserves Orchestrator phase', async () => {
+  const lines = [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-21T15:00:00Z', content: '<USER_REQUEST>Long session</USER_REQUEST>' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-21T15:00:05Z', model: 'gemini-4-neon-xhigh', input_tokens: 165_000, cache_read_tokens: 0, output_tokens: 1_000, tool_calls: [{ name: 'exit_plan_mode', args: { plan: 'P' } }] },
+    { step_index: 2, type: 'CHECKPOINT', status: 'DONE', created_at: '2026-12-21T15:01:00Z', output_tokens: 3_000 },
+    { step_index: 3, type: 'PLANNER_RESPONSE', created_at: '2026-12-21T15:01:10Z', model: 'gemini-4-hydrogen-high', input_tokens: 42_000, cache_read_tokens: 0, output_tokens: 500 },
+    { step_index: 4, type: 'PLANNER_RESPONSE', created_at: '2026-12-21T15:02:00Z', model: 'gemini-4-hydrogen-high', input_tokens: 138_000, cache_read_tokens: 42_000, output_tokens: 500 },
+    { step_index: 5, type: 'CHECKPOINT', status: 'DONE', created_at: '2026-12-21T15:03:00Z', output_tokens: 2_500 },
+    { step_index: 6, type: 'PLANNER_RESPONSE', created_at: '2026-12-21T15:03:10Z', model: 'gemini-4-hydrogen-high', input_tokens: 55_000, cache_read_tokens: 0, output_tokens: 500 },
+  ];
+  const report = analyzeTranscriptText(lines.map((l) => JSON.stringify(l)).join('\n'), VALID_UUID);
+  assert.equal(report.compactions.length, 2);
+  assert.deepEqual(
+    report.compactions.map((c) => ({
+      index: c.index,
+      step_index: c.step_index,
+      pre_context: c.pre_context,
+      post_context: c.post_context,
+      saved_tokens: c.saved_tokens,
+      saved_pct: c.saved_pct,
+      pending: c.pending,
+    })),
+    [
+      { index: 1, step_index: 2, pre_context: 165_000, post_context: 42_000, saved_tokens: 123_000, saved_pct: 74.5, pending: false },
+      { index: 2, step_index: 5, pre_context: 180_000, post_context: 55_000, saved_tokens: 125_000, saved_pct: 69.4, pending: false },
+    ],
+  );
+  assert.equal(report.orchestrator.active_phase, 'executor');
+
+  // Pending compaction at EOF
+  const eofLines = [
+    ...lines,
+    { step_index: 7, type: 'CHECKPOINT', status: 'DONE', created_at: '2026-12-21T15:04:00Z', output_tokens: 4_000 },
+  ];
+  const eofReport = analyzeTranscriptText(eofLines.map((l) => JSON.stringify(l)).join('\n'), VALID_UUID);
+  assert.equal(eofReport.compactions.length, 3);
+  assert.equal(eofReport.compactions[2].pending, true);
+  assert.equal(eofReport.compactions[2].post_context, null);
+  assert.equal(eofReport.compactions[2].saved_tokens, null);
+  assert.ok(eofReport.compactions[2].estimated_post_context > 0);
+  assert.equal(eofReport.orchestrator.active_phase, 'executor');
+
+  // CLI buildHealthSummary exposes orchestrator, runway, compactions
+  const { buildHealthSummary } = await import('../skills/session-health/scripts/check_health.mjs');
+  const summary = buildHealthSummary(report);
+  assert.equal(summary.orchestrator.enabled, true);
+  assert.equal(summary.orchestrator.active_phase, 'executor');
+  assert.equal(summary.compactions.length, 2);
+  assert.ok(summary.runway && typeof summary.runway.status === 'string');
+
+  // SKILL.md mentions Orchestrator & Runway
+  const skillMd = readFileSync(new URL('../skills/session-health/SKILL.md', import.meta.url), 'utf8');
+  assert.match(skillMd, /Planner vs Executor/i);
+  assert.match(skillMd, /runway/i);
+});
+
+test('FM-O1 & FM-O2: truncated transcript starting in executor phase and missing model/unmetered executor steps', () => {
+  const lines = [
+    { step_index: 50, type: 'PLANNER_RESPONSE', created_at: '2026-12-21T15:00:05Z', model: 'gemini-4-hydrogen-high', input_tokens: 40_000, cache_read_tokens: 0, output_tokens: 300 },
+    { step_index: 51, type: 'PLANNER_RESPONSE', created_at: '2026-12-21T15:00:10Z' }, // missing model & tokens
+    { step_index: 52, source: 'SYSTEM', type: 'USER_INPUT', created_at: '2026-12-21T15:00:15Z', content: '[plan review]\nDone' },
+    { step_index: 53, type: 'PLANNER_RESPONSE', created_at: '2026-12-21T15:00:20Z', model: 'gemini-4-neon-xhigh', input_tokens: 42_000, cache_read_tokens: 0, output_tokens: 500 },
+  ];
+  const report = analyzeTranscriptText(lines.map((l) => JSON.stringify(l)).join('\n'), VALID_UUID);
+  assert.equal(report.orchestrator.enabled, true);
+  assert.equal(report.orchestrator.active_phase, 'planner');
+  assert.equal(report.orchestrator.handoff_count, 1);
+  assert.equal(report.orchestrator.executor.steps, 2);
+  assert.equal(report.orchestrator.executor.unmetered_steps, 1);
+  assert.equal(report.orchestrator.executor.model, 'gemini-4-hydrogen-high');
+  assert.equal(report.orchestrator.planner.steps, 1);
+  assert.ok(Number.isFinite(report.orchestrator.executor.burn_share_pct));
+  assert.ok(Number.isFinite(report.orchestrator.executor.cache_hit_pct));
+  assert.ok(Number.isFinite(report.orchestrator.planner.burn_share_pct));
+  assert.ok(Number.isFinite(report.orchestrator.planner.cache_hit_pct));
+  const step51 = report.steps.find((s) => s.step_index === 51);
+  assert.equal(step51.role, 'executor');
+  assert.equal(step51.model, 'gemini-4-hydrogen-high');
+});
+
+test('FM-O4: UI renders Planner vs Executor live, Runway, Compactions, Compact alert alignment, EN/VI, and XSS safety', async () => {
+  const html = readFileSync(new URL('../sidecars/pulse/index.html', import.meta.url), 'utf8');
+  const scriptBody = html.match(/<script>([\s\S]*?)<\/script>/i)[1];
+
+  const orchPayload = {
+    ok: true,
+    session_id: VALID_UUID,
+    title: 'Orchestrator UI Test',
+    title_source: 'api',
+    primary_model: 'gemini-4-neon-xhigh',
+    last_model: 'gemini-4-hydrogen-high',
+    models: [{ model: 'gemini-4-neon-xhigh' }, { model: 'gemini-4-hydrogen-high' }],
+    context_window: 1_000_000,
+    ctx_window_pct: 11,
+    perf_warn: 150_000,
+    perf_crit: 300_000,
+    config_perf_warn: 150_000,
+    config_perf_crit: 300_000,
+    user_turn_count: 3,
+    model_step_count: 6,
+    tool_call_count: 4,
+    error_count: 0,
+    cache_miss_count: 1,
+    tokens_reloaded_by_miss: 40_000,
+    model_switch_count: 0,
+    cache_miss_events: [{ step_index: 4, cause: 'idle_timeout', label: 'Nghỉ 10p', reloaded_tokens: 40_000 }],
+    compaction_count: 1,
+    compactions: [
+      { index: 1, step_index: 12, timestamp: 1730000100, pre_context: 180_000, post_context: 55_000, saved_tokens: 125_000, saved_pct: 69.4, pending: false },
+    ],
+    runway: {
+      status: 'projected',
+      avg_growth_per_turn: 15_000,
+      sample_turns: 3,
+      tokens_to_warn: 40_000,
+      tokens_to_crit: 190_000,
+      turns_to_warn: 3,
+      turns_to_crit: 13,
+    },
+    orchestrator: {
+      enabled: true,
+      active_phase: 'executor',
+      handoff_count: 2,
+      planner: {
+        role: 'planner',
+        model: 'gemini-4-neon-xhigh',
+        steps: 3,
+        burn_tokens: 36_600,
+        burn_share_pct: 52.4,
+        cache_hit_pct: 57.7,
+        current_context: 33_000,
+        peak_context: 33_000,
+      },
+      executor: {
+        role: 'executor',
+        model: 'gemini-4-hydrogen-high',
+        steps: 3,
+        burn_tokens: 33_200,
+        burn_share_pct: 47.6,
+        cache_hit_pct: 64.0,
+        current_context: 32_000,
+        peak_context: 32_000,
+      },
+    },
+    totals: {
+      base_context: 50_000,
+      current_context: 110_000,
+      session_growth: 60_000,
+      cache_hit_pct: 61.0,
+      tokens_saved_by_cache: 102_000,
+    },
+    optimum: { score: 88, state: 'ok', label: 'Tiếp tục', reason: 'Ổn định' },
+    token_trend: { trend_label: 'Ổn định', mean_tokens: 20_000 },
+    steps: [
+      { step_index: 1, turn_index: 1, role: 'planner', orchestrator_handoff: false, model: 'gemini-4-neon-xhigh', has_usage: true, input_tokens: 50_000, uncached_input_tokens: 50_000, cached_tokens: 0, output_tokens: 1_000, delta_context: 50_000, cache_hit_rate: 0 },
+      { step_index: 2, turn_index: 1, role: 'executor', orchestrator_handoff: true, model: 'gemini-4-hydrogen-high', has_usage: true, input_tokens: 52_000, uncached_input_tokens: 52_000, cached_tokens: 0, output_tokens: 500, delta_context: 2_000, cache_hit_rate: 0 },
+    ],
+    turns: [{ turn_index: 1, step_index: 1, step_count: 2, total_tokens: 100_000, text: 'Build UI' }],
+    tools: [],
+  };
+
+  const singlePayload = {
+    ...orchPayload,
+    orchestrator: { enabled: false, active_phase: '', handoff_count: 0, planner: null, executor: null },
+    compaction_count: 0,
+    compactions: [],
+  };
+
+  let activePayload = orchPayload;
+  let pollFn = null;
+  const elements = new Map();
+  const activeTimers = [];
+
+  function makeClassList() {
+    const set = new Set();
+    return {
+      add: (...cls) => cls.forEach((c) => set.add(c)),
+      remove: (...cls) => cls.forEach((c) => set.delete(c)),
+      toggle: (c, force) => {
+        if (force === undefined) { set.has(c) ? set.delete(c) : set.add(c); }
+        else if (force) set.add(c);
+        else set.delete(c);
+      },
+      contains: (c) => set.has(c),
+    };
+  }
+
+  function makeEl(id = '', dataset = {}) {
+    const attrs = new Map();
+    const listeners = new Map();
+    let _innerHTML = '';
+    const el = {
+      id,
+      dataset: { ...dataset },
+      style: { props: new Map(), setProperty(k, v) { this.props.set(k, String(v)); }, removeProperty(k) { this.props.delete(k); } },
+      hidden: false, disabled: false, open: false, value: '', textContent: '', title: '', scrollTop: 0, children: [], className: '',
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
+      dispatch(type, targetEl = el) { for (const fn of listeners.get(type) || []) fn({ target: targetEl }); },
+      querySelectorAll() { return el.children; },
+      querySelector() { return null; },
+      closest(sel) {
+        if (sel === '[data-lang]' && el.dataset.lang) return el;
+        if (sel === '[data-view-mode]' && el.dataset.viewMode) return el;
+        return null;
+      },
+      focus() {}, select() {}, scrollIntoView() {}, contains() { return false; },
+    };
+    el.classList = makeClassList();
+    Object.defineProperty(el, 'innerHTML', {
+      get() { return _innerHTML; },
+      set(v) {
+        _innerHTML = String(v ?? '');
+        for (const m of _innerHTML.matchAll(/\bid="([A-Za-z0-9_-]+)"/g)) {
+          if (!elements.has(m[1])) elements.set(m[1], makeEl(m[1]));
+        }
+      },
+    });
+    if (id) elements.set(id, el);
+    return el;
+  }
+
+  const ids = [
+    'liveDot', 'viewModeBar', 'modelBadge', 'btnRefresh', 'stateBanner', 'appView',
+    'compactView', 'compactHeader', 'compactMetaBar', 'compactIdleBadge', 'compactBar',
+    'compactCols', 'compactTabsBar', 'compactTabOverviewBtn', 'compactTabSkillsBtn',
+    'compactSkillsPanel', 'compactIdleHint', 'compactFooterHint', 'btnCopyHandoffCompact',
+    'btnGoDetail', 'detailView', 'statusHeader', 'statusRing', 'statusHeroInfo', 'statusBody',
+    'btnCopyHandoff', 'copyFeedback', 'copyFallbackBox', 'accDetails', 'trendBadge',
+    'chartSvgHost', 'chartTip', 'detailCompactions', 'tabsBar', 'tabSkillsBtn', 'tabPanel',
+    'settingsMeta', 'inpPerfWarn', 'inpPerfCrit', 'btnApplyThresholds', 'btnResetThresholds',
+    'settingsMsg', 'themeModeBar', 'accentPresetBar', 'inpAccentColor', 'inpColorCache',
+    'inpColorNew', 'inpColorOut', 'btnResetAppearance', 'langBar', 'accHistory', 'accSettings',
+  ];
+  for (const id of ids) makeEl(id);
+
+  const btnLangEn = makeEl('', { lang: 'en' });
+  const btnLangVi = makeEl('', { lang: 'vi' });
+  elements.get('langBar').children = [btnLangEn, btnLangVi];
+
+  const sandbox = {
+    window: {
+      sidecar: {
+        conversationId: VALID_UUID,
+        async fetch(url) {
+          if (String(url).includes('/api/preferences')) return { ok: true, async json() { return { ok: true, preferences: {} }; } };
+          return { ok: true, async json() { return activePayload; } };
+        },
+      },
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+    },
+    document: {
+      hidden: false, activeElement: null, documentElement: makeEl('html'), body: makeEl('body'), head: makeEl('head'),
+      getElementById: (id) => elements.get(id) || null,
+      createElement: () => makeEl(),
+    },
+    location: { search: '' },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    navigator: { clipboard: { async writeText() {} } },
+    getComputedStyle: () => ({ getPropertyValue: () => '', backgroundColor: '' }),
+    setInterval: (fn) => { pollFn = fn; return 1; },
+    setTimeout: (fn, ms) => { const id = setTimeout(fn, Math.min(Number(ms) || 0, 5)); activeTimers.push(id); return id; },
+    clearTimeout: (id) => clearTimeout(id),
+    URLSearchParams, Date, Math, Number, String, Boolean, Array, Set, Map, Object, JSON,
+  };
+  sandbox.globalThis = sandbox;
+
+  try {
+    vm.runInNewContext(scriptBody, sandbox);
+    await new Promise((r) => setTimeout(r, 25));
+
+    const colsHtml = elements.get('compactCols').innerHTML;
+    // Track A #1: .bd-table has ONLY 3 context rows; alerts live outside .bd-table in .compact-alerts
+    const bdTableMatch = colsHtml.match(/<table class="bd-table">[\s\S]*?<\/table>/);
+    assert.ok(bdTableMatch, 'Compact view must render .bd-table');
+    assert.equal((bdTableMatch[0].match(/<tr\b/g) || []).length, 4, 'thead tr + 3 context rows only inside .bd-table');
+    assert.doesNotMatch(bdTableMatch[0], /Gãy cache|Đổi model/);
+    assert.match(colsHtml, /compact-alerts[\s\S]*?Gãy cache[\s\S]*?1 lần[\s\S]*?40\.0K/);
+
+    // Planner vs Executor table visible in both Compact and Detail
+    assert.match(colsHtml, /Planner vs Executor/);
+    assert.match(colsHtml, /Handoffs:\s*2×/);
+    assert.match(colsHtml, /orch-row-active[\s\S]*?Executor/);
+    assert.match(elements.get('statusBody').innerHTML, /Planner vs Executor/);
+
+    // Runway and compaction history visible
+    assert.match(colsHtml, /~3 lượt/);
+    assert.match(colsHtml, /180\.0K → 55\.0K/);
+    assert.equal(elements.get('detailCompactions').hidden, false);
+    assert.match(elements.get('detailCompactions').innerHTML, /180\.0K → 55\.0K[\s\S]*?69\.4%/);
+
+    // Steps tab shows role badges and neutral Handoff (no false model switch)
+    const tabHtml = elements.get('tabPanel').innerHTML;
+    assert.match(tabHtml, /tag-role-planner/);
+    assert.match(tabHtml, /tag-role-executor/);
+    assert.match(tabHtml, /tag-handoff/);
+    assert.doesNotMatch(tabHtml, /Đổi model/);
+
+    // Live poll flips active_phase executor -> planner
+    activePayload = {
+      ...orchPayload,
+      orchestrator: { ...orchPayload.orchestrator, active_phase: 'planner' },
+    };
+    pollFn();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.match(elements.get('compactCols').innerHTML, /orch-row-active[\s\S]*?Planner/);
+
+    // Custom thresholds dynamically update Runway
+    elements.get('inpPerfWarn').value = '125000';
+    elements.get('inpPerfCrit').value = '200000';
+    elements.get('btnApplyThresholds').dispatch('click');
+    assert.match(elements.get('compactCols').innerHTML, /~1 lượt/);
+
+    // EN switch
+    elements.get('langBar').dispatch('click', btnLangEn);
+    assert.match(elements.get('compactCols').innerHTML, /~1 turn/);
+
+    // XSS in model names escaped
+    activePayload = {
+      ...orchPayload,
+      orchestrator: {
+        ...orchPayload.orchestrator,
+        planner: { ...orchPayload.orchestrator.planner, model: '<img src=x onerror=alert(1)>' },
+        executor: { ...orchPayload.orchestrator.executor, model: '<script>evil()</script>' },
+      },
+    };
+    pollFn();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.doesNotMatch(elements.get('compactCols').innerHTML, /<img\b|<script\b/i);
+    assert.doesNotMatch(elements.get('statusBody').innerHTML, /<img\b|<script\b/i);
+
+    // Single-model hides Planner vs Executor
+    activePayload = singlePayload;
+    pollFn();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.doesNotMatch(elements.get('compactCols').innerHTML, /Planner vs Executor/);
+    assert.doesNotMatch(elements.get('statusBody').innerHTML, /Planner vs Executor/);
+    assert.equal(elements.get('detailCompactions').hidden, true);
+  } finally {
+    activeTimers.forEach((id) => clearTimeout(id));
+  }
+});
+
+test('Slice 1 audit regressions: post-compact runway ignores reset delta, PLANNER_RESPONSE [plan review] ignored, unmetered executor avoids planner model leak, superseded compaction renders cleanly', () => {
+  // 1. Critical #1: post-compaction reset delta must NOT pull runway negative
+  const postCompactLines = [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-21T15:00:00Z', content: '<USER_REQUEST>T1</USER_REQUEST>' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-21T15:00:05Z', model: 'gemini-4-neon-xhigh', input_tokens: 165_000, cache_read_tokens: 0, output_tokens: 500 },
+    { step_index: 2, type: 'CHECKPOINT', status: 'DONE', created_at: '2026-12-21T15:01:00Z', output_tokens: 2_000 },
+    { step_index: 3, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-21T15:01:05Z', content: '<USER_REQUEST>T2</USER_REQUEST>' },
+    { step_index: 4, type: 'PLANNER_RESPONSE', created_at: '2026-12-21T15:01:10Z', model: 'gemini-4-neon-xhigh', input_tokens: 42_000, cache_read_tokens: 0, output_tokens: 300 },
+    { step_index: 5, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-21T15:02:00Z', content: '<USER_REQUEST>T3</USER_REQUEST>' },
+    { step_index: 6, type: 'PLANNER_RESPONSE', created_at: '2026-12-21T15:02:05Z', model: 'gemini-4-neon-xhigh', input_tokens: 20_000, cache_read_tokens: 42_000, output_tokens: 300 },
+    { step_index: 7, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-21T15:03:00Z', content: '<USER_REQUEST>T4</USER_REQUEST>' },
+    { step_index: 8, type: 'PLANNER_RESPONSE', created_at: '2026-12-21T15:03:05Z', model: 'gemini-4-neon-xhigh', input_tokens: 20_000, cache_read_tokens: 62_000, output_tokens: 300 },
+  ];
+  const pcReport = analyzeTranscriptText(postCompactLines.map((l) => JSON.stringify(l)).join('\n'), VALID_UUID);
+  assert.equal(pcReport.runway.status, 'projected');
+  assert.equal(pcReport.runway.avg_growth_per_turn, 20_000);
+  assert.equal(pcReport.runway.sample_turns, 2);
+  assert.equal(pcReport.runway.turns_to_warn, 4); // (150K - 82K) / 20K = 3.4 -> 4
+
+  // 2. Critical #2: PLANNER_RESPONSE starting with [plan review] must NOT be swallowed or trigger orchestrator
+  const modelProseLines = [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-21T15:00:00Z', content: '<USER_REQUEST>Summarize</USER_REQUEST>' },
+    { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-21T15:00:05Z', model: 'gemini-4-neon-xhigh', input_tokens: 50_000, cache_read_tokens: 0, output_tokens: 400, content: '[plan review] Summary of your plan...' },
+  ];
+  const mpReport = analyzeTranscriptText(modelProseLines.map((l) => JSON.stringify(l)).join('\n'), VALID_UUID);
+  assert.equal(mpReport.orchestrator.enabled, false);
+  assert.equal(mpReport.token_step_count, 1);
+  assert.equal(mpReport.totals.current_context, 50_000);
+
+  // 3. Important #4: First Executor step missing model/tokens must NOT inherit Planner model
+  const execLeakLines = [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-21T15:00:00Z', content: '<USER_REQUEST>Go</USER_REQUEST>' },
+    { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-21T15:00:05Z', model: 'gemini-4-neon-xhigh', input_tokens: 40_000, cache_read_tokens: 0, output_tokens: 400, tool_calls: [{ name: 'exit_plan_mode', args: { plan: 'X' } }] },
+    { step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-21T15:00:10Z' }, // unmetered & missing model
+    { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-21T15:00:15Z', model: 'gemini-4-hydrogen-high', input_tokens: 42_000, cache_read_tokens: 0, output_tokens: 300 },
+  ];
+  const elReport = analyzeTranscriptText(execLeakLines.map((l) => JSON.stringify(l)).join('\n'), VALID_UUID);
+  assert.deepEqual(elReport.orchestrator.executor.models, ['gemini-4-hydrogen-high']);
+  assert.equal(elReport.steps.find((s) => s.step_index === 2).model, 'unknown');
+
+  // 4. Minor #6: Truncated executor-only session does NOT leak executor model onto planner
+  const execOnlyLines = [
+    { step_index: 10, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-21T15:00:05Z', model: 'gemini-4-hydrogen-high', input_tokens: 40_000, cache_read_tokens: 0, output_tokens: 300 },
+    { step_index: 11, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', created_at: '2026-12-21T15:00:10Z', content: '[plan review]\nDone' },
+  ];
+  const eoReport = analyzeTranscriptText(execOnlyLines.map((l) => JSON.stringify(l)).join('\n'), VALID_UUID);
+  assert.equal(eoReport.orchestrator.enabled, true);
+  assert.equal(eoReport.orchestrator.planner.model, 'unknown');
+  assert.equal(eoReport.orchestrator.executor.model, 'gemini-4-hydrogen-high');
+
+  // 5. Important #3: formatCompactionSummary handles superseded checkpoint (post_context: null, pending: false)
+  const html = readFileSync(new URL('../sidecars/pulse/index.html', import.meta.url), 'utf8');
+  const extractFn = (name) => {
+    const startIdx = html.indexOf(`function ${name}(`);
+    const braceStart = html.indexOf('{', startIdx);
+    let depth = 0;
+    for (let i = braceStart; i < html.length; i++) {
+      if (html[i] === '{') depth += 1;
+      else if (html[i] === '}') { depth -= 1; if (depth === 0) return html.slice(startIdx, i + 1); }
+    }
+    throw new Error(`Unbalanced braces for ${name}`);
+  };
+  const formatCompactionSummary = new Function(
+    'c',
+    'isEn',
+    `${extractFn('fmtTok')}\n${extractFn('formatCompactionSummary')}\nreturn formatCompactionSummary(c, isEn);`,
+  );
+  assert.equal(
+    formatCompactionSummary({ pre_context: 165_000, post_context: null, saved_pct: null, pending: false }, false),
+    '165.0K → — (đã ghi đè)',
+  );
+  assert.equal(
+    formatCompactionSummary({ pre_context: 165_000, post_context: null, saved_pct: null, pending: false }, true),
+    '165.0K → — (superseded)',
+  );
+});

@@ -1183,6 +1183,208 @@
       line-height: 1.45;
       resize: vertical;
     }
+    .compact-alerts {
+      margin-top: 6px;
+      padding-top: 5px;
+      border-top: 1px dashed var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .compact-alert-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--warn);
+      font-weight: 600;
+    }
+    .compact-alert-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-family: ui-monospace, Consolas, monospace;
+      white-space: nowrap;
+    }
+    .compact-alert-sub {
+      color: var(--dim);
+      font-weight: 500;
+      font-size: 11.5px;
+    }
+    .compact-runway,
+    .compact-compaction-line {
+      margin-top: 6px;
+      font-size: 11.5px;
+      color: var(--dim);
+      font-variant-numeric: tabular-nums;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .compact-runway strong,
+    .compact-compaction-line strong {
+      color: var(--fg);
+      font-weight: 600;
+    }
+    .compact-runway.warn strong { color: var(--warn); }
+    .compact-runway.crit strong { color: var(--err); }
+    .orch-card {
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      background: var(--surface);
+      padding: 7px 8px;
+    }
+    .orch-card-detail {
+      margin-bottom: 10px;
+    }
+    .orch-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-bottom: 5px;
+    }
+    .orch-title {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--dim);
+    }
+    .orch-meta {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--dim);
+      font-variant-numeric: tabular-nums;
+    }
+    .orch-phase-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    .orch-phase-pill.planner {
+      color: var(--accent);
+      background: var(--accent-soft);
+      border-color: var(--accent);
+    }
+    .orch-phase-pill.executor {
+      color: var(--tok-cache);
+      background: color-mix(in srgb, var(--tok-cache) 12%, transparent);
+      border-color: var(--tok-cache);
+    }
+    .orch-table-wrap {
+      overflow-x: auto;
+      max-width: 100%;
+    }
+    .orch-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 11.5px;
+      table-layout: fixed;
+    }
+    .orch-table th {
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--dim);
+      text-align: left;
+      padding: 0 4px 4px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .orch-table th.num,
+    .orch-table td.num {
+      text-align: right;
+      font-family: ui-monospace, Consolas, monospace;
+      padding: 4px 0 4px 4px;
+      white-space: nowrap;
+    }
+    .orch-table td {
+      padding: 4px 4px 4px 0;
+      border-bottom: 1px dashed var(--border);
+      vertical-align: middle;
+    }
+    .orch-table tr:last-child td { border-bottom: none; }
+    .orch-table tr.orch-row-active td {
+      background: var(--accent-soft);
+      font-weight: 600;
+    }
+    .orch-table tr.orch-row-active td:first-child {
+      box-shadow: inset 2px 0 0 var(--accent);
+      padding-left: 5px;
+    }
+    .orch-role-name {
+      display: block;
+      font-weight: 600;
+      color: var(--fg);
+      line-height: 1.25;
+    }
+    .orch-model-sub {
+      display: block;
+      font-size: 10.5px;
+      color: var(--dim);
+      font-weight: 400;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .compactions-box {
+      margin: 8px 0 10px;
+      padding: 7px 9px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      font-size: 12px;
+    }
+    .compactions-title {
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--dim);
+      margin-bottom: 4px;
+    }
+    .compaction-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 2.5px 0;
+      border-bottom: 1px dashed var(--border);
+      font-variant-numeric: tabular-nums;
+      flex-wrap: wrap;
+    }
+    .compaction-item:last-child { border-bottom: none; }
+    .tag-role-planner {
+      color: var(--accent);
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      font-weight: 600;
+    }
+    .tag-role-executor {
+      color: var(--tok-cache);
+      border-color: var(--tok-cache);
+      background: color-mix(in srgb, var(--tok-cache) 12%, transparent);
+      font-weight: 600;
+    }
+    .tag-handoff {
+      color: var(--fg);
+      border-color: var(--border);
+      background: var(--surface);
+      font-weight: 600;
+    }
   </style>
 </head>
 <body>
@@ -1278,6 +1480,7 @@
           <div id="chartSvgHost"></div>
           <div id="chartTip" class="chart-tip">Chạm hoặc click một cột để xem và cuộn tới bước đó.</div>
         </div>
+        <div id="detailCompactions" class="compactions-box" hidden></div>
         <div id="tabsBar" class="tabs">
           <button type="button" class="tab-btn active" data-tab="steps">Steps</button>
           <button type="button" class="tab-btn" data-tab="turns">Turns</button>
@@ -1444,6 +1647,7 @@
       const trendBadge = document.getElementById('trendBadge');
       const chartSvgHost = document.getElementById('chartSvgHost');
       const chartTip = document.getElementById('chartTip');
+      const detailCompactions = document.getElementById('detailCompactions');
       const tabsBar = document.getElementById('tabsBar');
       const tabSkillsBtn = document.getElementById('tabSkillsBtn');
       const tabPanel = document.getElementById('tabPanel');
@@ -2347,23 +2551,22 @@
           },
           { label: isEn ? 'Free' : 'Còn trống', value: fmtTok(freeTok), pctText: pctOfWin(freeTok, win), swatch: 'var(--border)', warn: false, title: '' },
         ];
+        const alerts = [];
         if (missCount > 0) {
-          breakdownRows.push({
+          alerts.push({
             label: isEn ? 'Cache misses' : 'Gãy cache',
             value: isEn ? `${missCount}x` : `${missCount} lần`,
-            pctText: missReloaded > 0 ? fmtTok(missReloaded) : '',
+            sub: missReloaded > 0 ? fmtTok(missReloaded) : '',
             swatch: 'var(--warn)',
-            warn: true,
             title: missTip,
           });
         }
         if (modelSwitches > 0) {
-          breakdownRows.push({
+          alerts.push({
             label: isEn ? 'Model switches' : 'Đổi model',
             value: isEn ? `${modelSwitches}x` : `${modelSwitches} lần`,
-            pctText: '',
+            sub: '',
             swatch: 'var(--warn)',
-            warn: true,
             title: isEn ? 'Switching models mid-session resets KV cache' : 'Đổi model giữa phiên làm reset KV cache',
           });
         }
@@ -2422,8 +2625,190 @@
             critPct: Math.min(100, ((Number(zoneInfo?.effCrit) || 0) / win) * 100),
           },
           breakdownRows,
+          alerts,
           topTurns,
         };
+      }
+
+      function shortModelName(model) {
+        const s = String(model || '').trim();
+        if (!s || s === 'unknown') return '—';
+        return s.replace(/^gemini-(?:4-)?/i, '').replace(/^claude-/i, 'c-');
+      }
+
+      function computeLiveRunway(data, zoneInfo) {
+        const rw = data?.runway;
+        if (!rw || typeof rw !== 'object') return null;
+        const t = data?.totals || {};
+        const curr = Math.max(0, Number(t.current_context) || 0);
+        const effWarn = Math.max(1, Number(zoneInfo?.effWarn || data?.perf_warn || 150_000));
+        const effCrit = Math.max(effWarn, Number(zoneInfo?.effCrit || data?.perf_crit || 300_000));
+        const isPending = Boolean(data?.compaction_pending || t.is_estimated_context);
+        if (isPending || rw.status === 'insufficient') {
+          return { status: 'insufficient', avgGrowth: 0, sampleTurns: 0, turnsToWarn: null, turnsToCrit: null };
+        }
+        const avg = Math.round(Number(rw.avg_growth_per_turn) || 0);
+        const sampleTurns = Number(rw.sample_turns) || 0;
+        if (rw.status === 'stable' || avg <= 0) {
+          return { status: 'stable', avgGrowth: avg, sampleTurns, turnsToWarn: null, turnsToCrit: null };
+        }
+        const turnsToWarn = curr >= effWarn ? 0 : Math.ceil((effWarn - curr) / avg);
+        const turnsToCrit = curr >= effCrit ? 0 : Math.ceil((effCrit - curr) / avg);
+        const status = curr >= effCrit ? 'overloaded' : curr >= effWarn ? 'warn_reached' : 'projected';
+        return { status, avgGrowth: avg, sampleTurns, turnsToWarn, turnsToCrit };
+      }
+
+      function formatRunwayLine(runway, isEn) {
+        if (!runway) return null;
+        if (runway.status === 'stable') {
+          return {
+            tone: '',
+            label: isEn ? 'Runway' : 'Đường băng',
+            value: isEn ? 'Stable (≤0/turn)' : 'Ổn định (≤0/lượt)',
+            tip: isEn ? `Based on last ${runway.sampleTurns} turn(s)` : `Tính trên ${runway.sampleTurns} lượt gần nhất`,
+          };
+        }
+        if (runway.status === 'insufficient') return null;
+        const turnUnit = (n) => (isEn ? (n === 1 ? 'turn' : 'turns') : 'lượt');
+        if (runway.status === 'overloaded') {
+          return {
+            tone: 'crit',
+            label: isEn ? 'Runway' : 'Đường băng',
+            value: isEn ? `Overload reached (+${fmtTok(runway.avgGrowth)}/turn)` : `Đã quá tải (+${fmtTok(runway.avgGrowth)}/lượt)`,
+            tip: isEn ? 'Save handoff and start a fresh chat' : 'Nên lưu handoff và mở phiên mới',
+          };
+        }
+        if (runway.status === 'warn_reached') {
+          return {
+            tone: 'warn',
+            label: isEn ? 'Runway' : 'Đường băng',
+            value: isEn
+              ? `~${runway.turnsToCrit} ${turnUnit(runway.turnsToCrit)} to overload`
+              : `~${runway.turnsToCrit} ${turnUnit(runway.turnsToCrit)} tới quá tải`,
+            tip: isEn ? `Avg +${fmtTok(runway.avgGrowth)}/turn` : `TB +${fmtTok(runway.avgGrowth)}/lượt`,
+          };
+        }
+        return {
+          tone: runway.turnsToWarn <= 3 ? 'warn' : '',
+          label: isEn ? 'Runway' : 'Đường băng',
+          value: isEn
+            ? `~${runway.turnsToWarn} ${turnUnit(runway.turnsToWarn)} to warn · ~${runway.turnsToCrit} to crit`
+            : `~${runway.turnsToWarn} ${turnUnit(runway.turnsToWarn)} tới cảnh báo · ~${runway.turnsToCrit} quá tải`,
+          tip: isEn
+            ? `Avg +${fmtTok(runway.avgGrowth)}/turn (last ${runway.sampleTurns})`
+            : `TB +${fmtTok(runway.avgGrowth)}/lượt (${runway.sampleTurns} lượt gần nhất)`,
+        };
+      }
+
+      function renderOrchestratorHtml(data, isEn, compactMode) {
+        const orch = data?.orchestrator;
+        if (!orch || !orch.enabled) return '';
+        const activePhase = orch.active_phase === 'executor' ? 'executor' : 'planner';
+        const phaseLabel = activePhase === 'executor' ? 'Executor' : 'Planner';
+        const handoffs = Number(orch.handoff_count) || 0;
+        const rows = [
+          { key: 'planner', label: 'Planner', info: orch.planner || {} },
+          { key: 'executor', label: 'Executor', info: orch.executor || {} },
+        ].map(({ key, label, info }) => {
+          const isActive = key === activePhase;
+          const fullModel = String(info.model || 'unknown');
+          const shortModel = shortModelName(fullModel);
+          const steps = Number(info.steps) || 0;
+          const burn = Number(info.burn_tokens) || 0;
+          const share = Number(info.burn_share_pct) || 0;
+          const cachePct = Number(info.cache_hit_pct) || 0;
+          const peak = Number(info.peak_context) || 0;
+          const rowTip = `${label}: ${fullModel} · Peak ${fmtTok(peak)} · Burn ${fmtTok(burn)} (${share}%) · Cache ${cachePct}%`;
+          return `
+            <tr class="${isActive ? 'orch-row-active' : ''}" title="${esc(rowTip)}">
+              <td>
+                <span class="orch-role-name">${esc(label)}</span>
+                <span class="orch-model-sub mono">${esc(shortModel)}</span>
+              </td>
+              <td class="num">${esc(steps)}</td>
+              <td class="num">
+                <span>${esc(fmtTok(burn))}</span>
+                <span class="orch-model-sub">${esc(Math.round(share))}%</span>
+              </td>
+              <td class="num">${esc(steps > 0 ? `${cachePct}%` : '—')}</td>
+            </tr>
+          `;
+        }).join('');
+
+        return `
+          <div class="orch-card${compactMode ? '' : ' orch-card-detail'}">
+            <div class="orch-head">
+              <span class="orch-title">Planner vs Executor</span>
+              <span class="orch-meta">
+                <span class="orch-phase-pill ${esc(activePhase)}">${esc(isEn ? 'Live:' : 'Đang chạy:')} ${esc(phaseLabel)}</span>
+                <span>Handoffs: ${esc(handoffs)}×</span>
+              </span>
+            </div>
+            <div class="orch-table-wrap">
+            <table class="orch-table">
+              <colgroup>
+                <col style="width:38%" />
+                <col style="width:14%" />
+                <col style="width:26%" />
+                <col style="width:22%" />
+              </colgroup>
+              <thead>
+                <tr>
+                  <th>${isEn ? 'Role' : 'Vai trò'}</th>
+                  <th class="num">${isEn ? 'Stp' : 'Bước'}</th>
+                  <th class="num">${isEn ? 'Burn' : 'Đốt'}</th>
+                  <th class="num">Cache</th>
+                </tr>
+              </thead>
+              <tbody>${rows}</tbody>
+            </table>
+            </div>
+          </div>
+        `;
+      }
+
+      function formatCompactionSummary(c, isEn) {
+        const pre = fmtTok(Number(c?.pre_context) || 0);
+        if (c?.pending) {
+          const est = fmtTok(Number(c?.estimated_post_context) || 0);
+          return isEn ? `${pre} → ~${est} (pending)` : `${pre} → ~${est} (tạm tính)`;
+        }
+        if (c?.post_context === null || c?.post_context === undefined) {
+          return isEn ? `${pre} → — (superseded)` : `${pre} → — (đã ghi đè)`;
+        }
+        const post = fmtTok(Number(c.post_context) || 0);
+        const hasSavedPct = c?.saved_pct !== null && c?.saved_pct !== undefined && Number.isFinite(Number(c.saved_pct));
+        const savedPct = hasSavedPct ? `-${Number(c.saved_pct).toFixed(1)}%` : '';
+        return savedPct ? `${pre} → ${post} (${savedPct})` : `${pre} → ${post}`;
+      }
+
+      function renderCompactionsDetail(data, isEn) {
+        if (!detailCompactions) return;
+        const list = Array.isArray(data?.compactions) ? data.compactions : [];
+        if (list.length === 0) {
+          detailCompactions.hidden = true;
+          detailCompactions.innerHTML = '';
+          return;
+        }
+        const itemsHtml = list.map((c, idx) => {
+          const no = Number(c?.index) || idx + 1;
+          const stepIdx = Number(c?.step_index) || 0;
+          const summary = formatCompactionSummary(c, isEn);
+          const savedTxt = !c?.pending && Number(c?.saved_tokens) > 0
+            ? ` · ${isEn ? 'Saved' : 'Giảm'} ${fmtTok(c.saved_tokens)}`
+            : '';
+          return `
+            <div class="compaction-item">
+              <span class="mono">#${esc(no)} · ${isEn ? 'Step' : 'Bước'} #${esc(stepIdx)}</span>
+              <span class="mono">${esc(summary)}${esc(savedTxt)}</span>
+            </div>
+          `;
+        }).join('');
+        detailCompactions.innerHTML = `
+          <div class="compactions-title">${isEn ? `Compactions (${list.length})` : `Lịch sử /compact (${list.length})`}</div>
+          ${itemsHtml}
+        `;
+        detailCompactions.hidden = false;
       }
 
       function formatModelBadge(data) {
@@ -2536,6 +2921,11 @@
         const switchChipHtml = modelSwitches > 0
           ? `<span class="diag-chip yellow" title="${isEn ? 'Switching models mid-session resets KV cache' : 'Đổi model giữa phiên làm reset KV cache'}"><i class="dot yellow"></i>${isEn ? `Model switches: ${esc(modelSwitches)}x` : `Đổi model: ${esc(modelSwitches)} lần`}</span>`
           : '';
+        const runwayInfo = formatRunwayLine(computeLiveRunway(data, zoneInfo), isEn);
+        const runwayChipHtml = runwayInfo
+          ? `<span class="diag-chip ${esc(runwayInfo.tone === 'crit' ? 'red' : runwayInfo.tone)}" title="${esc(runwayInfo.tip)}">${esc(runwayInfo.label)}: ${esc(runwayInfo.value)}</span>`
+          : '';
+        const orchDetailHtml = renderOrchestratorHtml(data, isEn, false);
         const reasonHtml = !isEn && !zoneInfo.isCustom && opt.reason
           ? `<div class="advice-diag">${esc(opt.reason)}</div>`
           : '';
@@ -2553,11 +2943,13 @@
               <div class="metric-note">${esc(data.tool_call_count)} tools${esc(data.error_count > 0 ? ` · ${data.error_count} ${isEn ? 'errors' : 'lỗi'}` : '')}</div>
             </div>
           </div>
+          ${orchDetailHtml}
           <div class="advice-box ${esc(zoneInfo.zone)}">
             <div class="advice-main">${esc(zoneInfo.advice)}</div>
             <div class="diag-chips">
               <span class="diag-chip yellow"><i class="dot yellow"></i>${isEn ? 'Warn ≥' : 'Cảnh báo ≥'} ${esc(fmtTok(zoneInfo.effWarn))}</span>
               <span class="diag-chip red"><i class="dot red"></i>${isEn ? 'Overload ≥' : 'Quá tải ≥'} ${esc(fmtTok(zoneInfo.effCrit))}</span>
+              ${runwayChipHtml}
               ${missChipHtml}
               ${switchChipHtml}
               ${compactEstChipHtml}
@@ -2744,13 +3136,35 @@
             }).join('')
           : `<div class="preview-txt">${isEn ? 'No metered turns yet.' : 'Chưa có lượt hỏi nào tiêu thụ token.'}</div>`;
 
+        const alertsHtml = m.alerts && m.alerts.length > 0
+          ? `<div class="compact-alerts">${m.alerts.map((al) => `
+              <div class="compact-alert-row"${al.title ? ` title="${esc(al.title)}"` : ''}>
+                <span class="bd-label"><i class="bd-swatch" style="background:${esc(al.swatch)}"></i>${esc(al.label)}</span>
+                <span class="compact-alert-right"><span>${esc(al.value)}</span>${al.sub ? `<span class="compact-alert-sub">${esc(al.sub)}</span>` : ''}</span>
+              </div>
+            `).join('')}</div>`
+          : '';
+        const runwayCompactInfo = formatRunwayLine(computeLiveRunway(data, zoneInfo), isEn);
+        const runwayCompactHtml = runwayCompactInfo
+          ? `<div class="compact-runway ${esc(runwayCompactInfo.tone)}" title="${esc(runwayCompactInfo.tip)}"><span>${esc(runwayCompactInfo.label)}</span><strong>${esc(runwayCompactInfo.value)}</strong></div>`
+          : '';
+        const compactionsList = Array.isArray(data?.compactions) ? data.compactions : [];
+        const compactionCompactHtml = compactionsList.length > 0
+          ? `<div class="compact-compaction-line"><span>${isEn ? `Compactions (${compactionsList.length})` : `/compact (${compactionsList.length})`}</span><strong class="mono">${esc(formatCompactionSummary(compactionsList[compactionsList.length - 1], isEn))}</strong></div>`
+          : '';
+        const orchCompactHtml = renderOrchestratorHtml(data, isEn, true);
+
         compactCols.innerHTML = `
           <div class="compact-col-left">
             <table class="bd-table">
               <thead><tr><th>${isEn ? 'Item' : 'Hạng mục'}</th><th class="num">Tokens</th><th class="pct">%</th></tr></thead>
               <tbody>${bdHtml}</tbody>
             </table>
+            ${alertsHtml}
+            ${runwayCompactHtml}
+            ${compactionCompactHtml}
           </div>
+          ${orchCompactHtml}
           <div class="compact-col-right">
             <div class="compact-sec-title">${isEn ? 'Top Context Growth Turns' : 'Lượt phình ngữ cảnh (Top 3)'}</div>
             <div class="top-turns">${turnsHtml}</div>
@@ -2901,10 +3315,16 @@
             const toolsHtml = (s.tool_details || []).map((td) => (
               `<span class="tag">${esc(td.name)}${esc(td.summary ? ': ' + td.summary : '')}</span>`
             )).join('');
+            const roleTagHtml = s.role === 'planner'
+              ? '<span class="tag tag-role-planner">Planner</span>'
+              : (s.role === 'executor' ? '<span class="tag tag-role-executor">Executor</span>' : '');
+            const handoffTagHtml = s.orchestrator_handoff
+              ? `<span class="tag tag-handoff">⇄ Handoff</span>`
+              : '';
             const warnTagHtml = s.cache_miss
               ? `<span class="tag tag-warn">${isEn ? `⚠ Cache miss · ${esc(missCauseEn(s))}` : `⚠ Mất cache · ${esc(s.cache_miss_label)}`}</span>`
               : (s.model_switched ? `<span class="tag tag-warn">${isEn ? `⚠ Model switch (${esc(s.prev_model)} → ${esc(s.model)})` : `⚠ Đổi model (${esc(s.prev_model)} → ${esc(s.model)})`}</span>` : '');
-            const allTagsHtml = warnTagHtml + toolsHtml;
+            const allTagsHtml = roleTagHtml + handoffTagHtml + warnTagHtml + toolsHtml;
             const errHtml = s.error ? `<div class="err-txt">${isEn ? 'Error:' : 'Lỗi:'} ${esc(s.error)}</div>` : '';
             return `
               <div id="step-row-${esc(s.step_index)}" class="item-card ${esc(hl)}">
@@ -3057,6 +3477,7 @@
         renderCompactView(data, !isNewSession);
         updateIdleIndicator();
         renderChart(data);
+        renderCompactionsDetail(data, isEn);
         renderTabContent(data, !isNewSession);
         renderSettings(data);
         if (isNewSession && accHistory && accHistory.open) {

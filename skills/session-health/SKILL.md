@@ -30,6 +30,8 @@ Reply concisely in the **same language as the user's message** (e.g., English or
    - **Context Split:** `Base Context (Step 1): base_context` · `Growth: +session_growth`
    - **Health & Cache:** `Health: health_score/100 (health_label)` · `Cache Hit Rate: cache_hit_pct%` (`tokens_saved_by_cache` tokens saved) · `user_turns turns / model_steps steps / tool_calls tools`
    - **Cache Misses & Model Switches (only when > 0):** if `cache_miss_count > 0` or `model_switch_count > 0`, add one concise line showing `cache_miss_count` (`tokens_reloaded_by_miss` tokens reloaded), `model_switch_count`, and the recent causes from `cache_miss_events`.
+   - **Planner vs Executor Split (only when `orchestrator.enabled` is true):** show `orchestrator.active_phase`, `orchestrator.handoff_count`, and a concise 2-row comparison of `planner` vs `executor` (`model`, `steps`, `burn_tokens` & `burn_share_pct%`, `cache_hit_pct%`).
+   - **Context Runway & Compactions (when available):** if `runway.status` is `projected`, `warn_reached`, `overloaded`, or `stable`, show average `+tok/turn` and estimated turns to Warn/Overload. If `compaction_count > 0`, mention the latest compaction savings from `compactions`.
 2. **Top 3 Context-Growth Steps (`top_heavy_steps`):**
    - List each step concisely: `Step #step_index (Turn turn_index)` · `+delta_context` (`uncached_input_tokens` new, `cache_hit_rate%` cache) · primary tool names if present.
    - If `top_heavy_steps` is empty, note that the session has no metered token steps yet.
