@@ -133,6 +133,7 @@ function attachLiveFields(baseData, liveMeta, subagents, prefs) {
       run_state: liveMeta ? liveMeta.run_state : 'unknown',
       effective_run_state: effectiveRunState,
       active_subagents: activeSubagents,
+      create_time: liveMeta?.create_time || '',
       update_time: liveMeta?.update_time || '',
       parent_conversation_id: liveMeta?.parent_conversation_id || '',
     },

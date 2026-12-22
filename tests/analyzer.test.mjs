@@ -5952,3 +5952,354 @@ test('Slice 2 audit regressions: ignore parentConversationId/rootConversationId,
   });
   assert.equal(arrKids, null);
 });
+
+test('Slice 2.1: wall-clock elapsed timer, tree activity totals, compact burn label, single-turn runway clarity, and timing parity', async () => {
+  const { buildHealthSummary } = await import('../skills/session-health/scripts/check_health.mjs');
+  const baseReport = analyzeTranscriptText(
+    makeJsonl([
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-22T13:00:00Z', content: 'Test timing' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', created_at: '2026-12-22T13:05:30Z', input_tokens: 20_000, cache_read_tokens: 0, output_tokens: 1_000 },
+    ]),
+    VALID_UUID,
+    TEST_CONFIG,
+  );
+
+  // 1. Backend & CLI timing parity
+  const summary = buildHealthSummary(
+    baseReport,
+    {
+      title: 'Timing Parity',
+      run_state: 'idle',
+      create_time: '2026-12-22T13:00:00Z',
+      update_time: '2026-12-22T13:05:30Z',
+      parent_conversation_id: '',
+    },
+    null,
+  );
+  assert.equal(summary.live_state.create_time, '2026-12-22T13:00:00Z');
+  assert.equal(summary.first_timestamp, baseReport.first_timestamp);
+  assert.equal(summary.last_timestamp, baseReport.last_timestamp);
+  assert.equal(summary.duration_seconds, 330);
+
+  const mainSrc = readFileSync(new URL('../sidecars/pulse/main.mjs', import.meta.url), 'utf8');
+  assert.match(mainSrc, /create_time:\s*liveMeta\?\.create_time\s*\|\|\s*''/);
+
+  // 2. VM DOM harness for Slice 2.1 UX polish
+  const html = readFileSync(new URL('../sidecars/pulse/index.html', import.meta.url), 'utf8');
+  const scriptBody = html.match(/<script>([\s\S]*?)<\/script>/i)[1];
+
+  const baseStartSec = Math.floor(Date.now() / 1000) - 240; // 4m ago
+  const basePayload = {
+    ok: true,
+    session_id: VALID_UUID,
+    title: 'Boost Polish',
+    title_source: 'api',
+    primary_model: 'gemini-4-neon-xhigh',
+    last_model: 'gemini-4-neon-xhigh',
+    models: [{ model: 'gemini-4-neon-xhigh' }],
+    context_window: 1_000_000,
+    ctx_window_pct: 9.5,
+    perf_warn: 150_000,
+    perf_crit: 300_000,
+    config_perf_warn: 150_000,
+    config_perf_crit: 300_000,
+    first_timestamp: baseStartSec,
+    last_timestamp: baseStartSec + 100,
+    last_step_timestamp: baseStartSec + 100,
+    duration_seconds: 100,
+    user_turn_count: 1,
+    model_step_count: 8,
+    tool_call_count: 17,
+    error_count: 0,
+    cache_miss_count: 0,
+    tokens_reloaded_by_miss: 0,
+    model_switch_count: 0,
+    cache_miss_events: [],
+    compaction_count: 0,
+    compactions: [],
+    orchestrator: { enabled: false, active_phase: '', handoff_count: 0, planner: null, executor: null },
+    runway: {
+      status: 'projected',
+      avg_growth_per_turn: 74_900,
+      sample_turns: 1,
+      tokens_to_warn: 55_200,
+      tokens_to_crit: 205_200,
+      turns_to_warn: 1,
+      turns_to_crit: 3,
+    },
+    live_state: {
+      available: true,
+      run_state: 'idle',
+      effective_run_state: 'waiting_subagent',
+      active_subagents: 1,
+      create_time: new Date(baseStartSec * 1000).toISOString(),
+      update_time: new Date((baseStartSec + 120) * 1000).toISOString(),
+      parent_conversation_id: '',
+    },
+    subagents: {
+      available: true,
+      source: 'rpc',
+      total: 2,
+      running_count: 1,
+      cancelling_count: 0,
+      idle_count: 1,
+      truncated: false,
+      total_burn_tokens: 40_000,
+      tree_burn_tokens: 100_000,
+      total_tokens: 90_000,
+      total_steps: 7,
+      total_tool_calls: 9,
+      distinct_models: ['gemini-4-neon-xhigh'],
+      items: [
+        {
+          id: '22222222-2222-4222-8222-222222222222',
+          parent_id: VALID_UUID,
+          depth: 1,
+          label: 'DeepInvestigator',
+          type_name: 'self',
+          run_state: 'running',
+          model: 'gemini-4-neon-xhigh',
+          steps: 7,
+          tool_calls: 9,
+          burn_tokens: 40_000,
+          peak_context: 60_000,
+          cache_hit_pct: 62,
+          started_at_ms: baseStartSec * 1000 + 15_000,
+          updated_at_ms: baseStartSec * 1000 + 180_000,
+        },
+      ],
+    },
+    totals: {
+      base_context: 19_900,
+      current_context: 94_800,
+      session_growth: 74_900,
+      uncached_input_tokens: 55_000,
+      output_tokens: 5_000,
+      cache_hit_pct: 69,
+      tokens_saved_by_cache: 190_000,
+    },
+    optimum: { score: 67, state: 'ok', label: 'Tiếp tục', reason: 'Ổn định' },
+    token_trend: { trend_label: 'Ổn định', mean_tokens: 20_000 },
+    steps: [],
+    turns: [{ turn_index: 1, timestamp: baseStartSec, step_count: 8, total_tokens: 60_000, text: '/boost test' }],
+    tools: [],
+    skills: [],
+  };
+
+  let activePayload = basePayload;
+  let pollFn = null;
+  let fakeNowMs = (baseStartSec + 240) * 1000;
+  const elements = new Map();
+  const activeTimers = [];
+
+  function makeClassList() {
+    const set = new Set();
+    return {
+      add: (...cls) => cls.forEach((c) => set.add(c)),
+      remove: (...cls) => cls.forEach((c) => set.delete(c)),
+      toggle: (c, force) => {
+        if (force === undefined) { set.has(c) ? set.delete(c) : set.add(c); }
+        else if (force) set.add(c);
+        else set.delete(c);
+      },
+      contains: (c) => set.has(c),
+    };
+  }
+
+  function makeEl(id = '', dataset = {}) {
+    const attrs = new Map();
+    const listeners = new Map();
+    let _innerHTML = '';
+    const el = {
+      id,
+      dataset: { ...dataset },
+      style: { props: new Map(), setProperty(k, v) { this.props.set(k, String(v)); }, removeProperty(k) { this.props.delete(k); } },
+      hidden: false, disabled: false, open: false, value: '', textContent: '', title: '', scrollTop: 0, children: [], className: '',
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
+      dispatch(type, targetEl = el) { for (const fn of listeners.get(type) || []) fn({ target: targetEl }); },
+      querySelectorAll() { return el.children; },
+      querySelector() { return null; },
+      closest(sel) {
+        if (sel === '[data-lang]' && el.dataset.lang) return el;
+        return null;
+      },
+      focus() {}, select() {}, scrollIntoView() {}, contains() { return false; },
+    };
+    el.classList = makeClassList();
+    Object.defineProperty(el, 'innerHTML', {
+      get() { return _innerHTML; },
+      set(v) {
+        _innerHTML = String(v ?? '');
+        for (const m of _innerHTML.matchAll(/\bid="([A-Za-z0-9_-]+)"/g)) {
+          if (!elements.has(m[1])) elements.set(m[1], makeEl(m[1]));
+        }
+      },
+    });
+    if (id) elements.set(id, el);
+    return el;
+  }
+
+  for (const id of [
+    'liveDot', 'liveRunBadge', 'viewModeBar', 'modelBadge', 'btnRefresh', 'stateBanner', 'appView',
+    'compactView', 'compactHeader', 'compactMetaBar', 'compactIdleBadge', 'compactBar',
+    'compactCols', 'compactTabsBar', 'compactTabOverviewBtn', 'compactTabSkillsBtn',
+    'compactTabSubagentsBtn', 'compactSkillsPanel', 'compactSubagentsPanel', 'compactIdleHint',
+    'compactFooterHint', 'btnCopyHandoffCompact', 'btnGoDetail', 'detailView', 'statusHeader',
+    'statusRing', 'statusHeroInfo', 'statusBody', 'btnCopyHandoff', 'copyFeedback', 'copyFallbackBox',
+    'accDetails', 'trendBadge', 'chartSvgHost', 'chartTip', 'detailCompactions', 'tabsBar',
+    'tabSkillsBtn', 'tabSubagentsBtn', 'tabPanel', 'settingsMeta', 'inpPerfWarn', 'inpPerfCrit',
+    'btnApplyThresholds', 'btnResetThresholds', 'settingsMsg', 'themeModeBar', 'accentPresetBar',
+    'inpAccentColor', 'inpColorCache', 'inpColorNew', 'inpColorOut', 'btnResetAppearance',
+    'langBar', 'accHistory', 'accSettings',
+  ]) makeEl(id);
+
+  const btnLangEn = makeEl('', { lang: 'en' });
+  const btnLangVi = makeEl('', { lang: 'vi' });
+  elements.get('langBar').children = [btnLangEn, btnLangVi];
+
+  const FakeDate = function (...args) {
+    return args.length ? new Date(...args) : new Date(fakeNowMs);
+  };
+  FakeDate.now = () => fakeNowMs;
+  FakeDate.parse = Date.parse;
+
+  const sandbox = {
+    window: {
+      sidecar: {
+        conversationId: VALID_UUID,
+        async fetch(url) {
+          if (String(url).includes('/api/preferences')) return { ok: true, async json() { return { ok: true, preferences: {} }; } };
+          return { ok: true, async json() { return activePayload; } };
+        },
+      },
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+    },
+    document: {
+      hidden: false, activeElement: null, documentElement: makeEl('html'), body: makeEl('body'), head: makeEl('head'),
+      getElementById: (id) => elements.get(id) || null,
+      querySelectorAll: () => [],
+      createElement: () => makeEl(),
+    },
+    location: { search: '' },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    navigator: { clipboard: { async writeText() {} } },
+    getComputedStyle: () => ({ getPropertyValue: () => '', backgroundColor: '' }),
+    setInterval: (fn) => { pollFn = fn; return 1; },
+    setTimeout: (fn, ms) => { const id = setTimeout(fn, Math.min(Number(ms) || 0, 5)); activeTimers.push(id); return id; },
+    clearTimeout: (id) => clearTimeout(id),
+    URLSearchParams, Date: FakeDate, Math, Number, String, Boolean, Array, Set, Map, Object, JSON,
+  };
+  sandbox.globalThis = sandbox;
+
+  try {
+    vm.runInNewContext(scriptBody, sandbox);
+    await new Promise((r) => setTimeout(r, 25));
+
+    // A. Active 1-turn waiting_subagent: live timer visible with elapsed-active, Idle suppressed
+    const compactElapsed = elements.get('compactElapsedBadge');
+    const detailElapsed = elements.get('elapsedBadge');
+    assert.ok(compactElapsed && detailElapsed);
+    assert.equal(compactElapsed.hidden, false);
+    assert.equal(detailElapsed.hidden, false);
+    assert.equal(compactElapsed.className, 'pill elapsed-active');
+    assert.equal(compactElapsed.textContent, 'Chạy: 4p');
+    assert.equal(elements.get('compactIdleBadge').hidden, true);
+
+    // Tick advances live elapsed timer
+    fakeNowMs += 35_000;
+    pollFn();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(compactElapsed.textContent, 'Chạy: 4p35s');
+
+    // Tree activity in Compact & Detail + Compact Burn label + Runway 1-turn clarity (VI)
+    assert.match(elements.get('compactMetaBar').innerHTML, /8 \(\+7 sub\) bước · 17 \(\+9 sub\) tools/);
+    assert.match(elements.get('statusBody').innerHTML, /Sub \+7 bước \/ \+9 tools/);
+    assert.match(elements.get('compactCols').innerHTML, /Đốt \+40\.0K/);
+    assert.match(elements.get('compactCols').innerHTML, /\(1 lượt mẫu\)/);
+
+    // Switch to EN
+    elements.get('langBar').dispatch('click', btnLangEn);
+    assert.equal(compactElapsed.textContent, 'Run: 4m35s');
+    assert.match(elements.get('compactMetaBar').innerHTML, /8 \(\+7 sub\) steps · 17 \(\+9 sub\) tools/);
+    assert.match(elements.get('statusBody').innerHTML, /Sub \+7 steps \/ \+9 tools/);
+    assert.match(elements.get('compactCols').innerHTML, /Burn \+40\.0K/);
+    assert.match(elements.get('compactCols').innerHTML, /\(1-turn est\.\)/);
+
+    // B. Completed 1-turn idle (39m38s) — ignores stale future live_state.update_time (e.g., rename/archive)
+    const startSec = 1_797_945_067;
+    const subEndMs = (startSec + 2378) * 1000; // 39m38s
+    fakeNowMs = (startSec + 2500) * 1000;
+    activePayload = {
+      ...basePayload,
+      first_timestamp: startSec,
+      last_timestamp: startSec + 2000,
+      last_step_timestamp: startSec + 2000,
+      live_state: {
+        ...basePayload.live_state,
+        effective_run_state: 'idle',
+        active_subagents: 0,
+        update_time: new Date((startSec + 9999) * 1000).toISOString(),
+      },
+      subagents: {
+        ...basePayload.subagents,
+        running_count: 0,
+        idle_count: 1,
+        items: [{ ...basePayload.subagents.items[0], run_state: 'idle', updated_at_ms: subEndMs }],
+      },
+      turns: [{ turn_index: 1, timestamp: startSec, step_count: 8, total_tokens: 60_000, text: '/boost test' }],
+      runway: { ...basePayload.runway, sample_turns: 3 },
+    };
+    elements.get('langBar').dispatch('click', btnLangVi);
+    pollFn();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(compactElapsed.className, 'pill elapsed-pill');
+    assert.equal(compactElapsed.textContent, 'Chạy: 39p38s');
+    assert.equal(elements.get('compactIdleBadge').hidden, false);
+    assert.doesNotMatch(elements.get('compactCols').innerHTML, /\(1 lượt mẫu\)/, 'sample_turns >= 2 must not append 1-turn suffix');
+
+    elements.get('langBar').dispatch('click', btnLangEn);
+    assert.equal(compactElapsed.textContent, 'Run: 39m38s');
+    assert.doesNotMatch(elements.get('compactCols').innerHTML, /\(1-turn est\.\)/);
+
+    // C. Completed multi-turn idle (2 turns): shows Last turn with total session span in tooltip
+    activePayload = {
+      ...activePayload,
+      user_turn_count: 2,
+      turns: [
+        { turn_index: 1, timestamp: startSec, step_count: 4, total_tokens: 30_000, text: 'First' },
+        { turn_index: 2, timestamp: startSec + 1800, step_count: 4, total_tokens: 30_000, text: 'Second' },
+      ],
+      last_timestamp: startSec + 2400,
+      last_step_timestamp: startSec + 2400,
+      subagents: { ...activePayload.subagents, total: 0, total_steps: 0, total_tool_calls: 0, items: [] },
+    };
+    elements.get('langBar').dispatch('click', btnLangVi);
+    pollFn();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(compactElapsed.textContent, 'Lượt cuối: 10p');
+    assert.match(compactElapsed.title, /Tổng phiên:\s*40p/);
+    assert.doesNotMatch(elements.get('compactMetaBar').innerHTML, /\(\+\d+ sub\)/);
+
+    elements.get('langBar').dispatch('click', btnLangEn);
+    assert.equal(compactElapsed.textContent, 'Last turn: 10m');
+    assert.match(compactElapsed.title, /Total session:\s*40m/);
+
+    // D. Zero/missing timestamps hide elapsed badge cleanly
+    activePayload = {
+      ...activePayload,
+      first_timestamp: 0,
+      last_timestamp: 0,
+      last_step_timestamp: 0,
+      turns: [],
+      live_state: { ...activePayload.live_state, create_time: '', update_time: '' },
+    };
+    pollFn();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(compactElapsed.hidden, true);
+    assert.equal(detailElapsed.hidden, true);
+  } finally {
+    activeTimers.forEach((id) => clearTimeout(id));
+  }
+});

@@ -384,6 +384,15 @@
       font-size: 11.5px;
       padding: 2px 7px;
     }
+    .pill.elapsed-pill {
+      font-variant-numeric: tabular-nums;
+    }
+    .pill.elapsed-active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border-color: transparent;
+      font-variant-numeric: tabular-nums;
+    }
     .ctx-headline {
       font-family: ui-monospace, Consolas, monospace;
       font-size: 17px;
@@ -2527,6 +2536,101 @@
         }
       }
 
+      function computeTaskElapsed(data, nowMs = Date.now()) {
+        const effState = getEffectiveRunState(data);
+        const isActive = effState === 'running' || effState === 'waiting_subagent' || effState === 'cancelling';
+        const turns = Array.isArray(data?.turns) ? data.turns : [];
+        const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
+        const lastTurnStartMs = Number(lastTurn?.timestamp) > 0 ? Number(lastTurn.timestamp) * 1000 : 0;
+        const firstTsMs = Number(data?.first_timestamp) > 0 ? Number(data.first_timestamp) * 1000 : 0;
+        const rpcCreateRaw = data?.live_state?.create_time ? Date.parse(String(data.live_state.create_time)) : NaN;
+        const rpcCreateMs = Number.isFinite(rpcCreateRaw) && rpcCreateRaw > 0 ? rpcCreateRaw : 0;
+        const sessionStartMs = firstTsMs || rpcCreateMs;
+        const startMs = lastTurnStartMs || sessionStartMs;
+        if (startMs <= 0) {
+          return {
+            visible: false,
+            isActive,
+            elapsedSec: 0,
+            sessionSec: 0,
+            startMs: 0,
+            endMs: 0,
+            sessionStartMs: 0,
+            isMultiTurn: false,
+          };
+        }
+        const subItems = Array.isArray(data?.subagents?.items) ? data.subagents.items : [];
+        let maxSubUpdatedMs = 0;
+        for (const it of subItems) {
+          const u = Number(it?.updated_at_ms) || 0;
+          if (u > maxSubUpdatedMs) maxSubUpdatedMs = u;
+        }
+        const parentLastMs = Math.max(Number(data?.last_timestamp) || 0, Number(data?.last_step_timestamp) || 0) * 1000;
+        const rpcUpdateRaw = data?.live_state?.update_time ? Date.parse(String(data.live_state.update_time)) : NaN;
+        const rpcUpdateMs = Number.isFinite(rpcUpdateRaw) && rpcUpdateRaw > 0 ? rpcUpdateRaw : 0;
+        const idleEndMs = Math.max(parentLastMs, maxSubUpdatedMs) || rpcUpdateMs;
+        const endMs = isActive ? Math.max(startMs, Number(nowMs) || startMs) : idleEndMs;
+        const elapsedSec = endMs > startMs ? Math.floor((endMs - startMs) / 1000) : 0;
+        const sessionSec = sessionStartMs > 0 && endMs > sessionStartMs ? Math.floor((endMs - sessionStartMs) / 1000) : elapsedSec;
+        const visible = isActive ? (startMs > 0) : (elapsedSec >= 1);
+        const isMultiTurn = Math.max(Number(data?.user_turn_count) || 0, turns.length) > 1;
+        return {
+          visible,
+          isActive,
+          elapsedSec,
+          sessionSec,
+          startMs,
+          endMs,
+          sessionStartMs,
+          isMultiTurn,
+        };
+      }
+
+      function updateTaskElapsedIndicator() {
+        const detailEl = document.getElementById('elapsedBadge');
+        const compactEl = document.getElementById('compactElapsedBadge');
+        if (!currentData || !currentData.ok) {
+          if (detailEl) detailEl.hidden = true;
+          if (compactEl) compactEl.hidden = true;
+          return;
+        }
+        const nowMs = Date.now();
+        const info = computeTaskElapsed(currentData, nowMs);
+        if (!info.visible) {
+          if (detailEl) detailEl.hidden = true;
+          if (compactEl) compactEl.hidden = true;
+          return;
+        }
+        const isEn = typeof uiLang === 'string' && uiLang === 'en';
+        const durTxt = fmtElapsed(info.startMs, info.endMs, info.isActive, nowMs, isEn);
+        let label;
+        if (info.isActive) {
+          label = isEn ? `Run: ${durTxt}` : `Chạy: ${durTxt}`;
+        } else if (info.isMultiTurn) {
+          label = isEn ? `Last turn: ${durTxt}` : `Lượt cuối: ${durTxt}`;
+        } else {
+          label = isEn ? `Run: ${durTxt}` : `Chạy: ${durTxt}`;
+        }
+        let tip;
+        if (info.isMultiTurn && info.sessionStartMs > 0 && info.sessionSec > info.elapsedSec) {
+          const sessTxt = fmtElapsed(info.sessionStartMs, info.endMs, info.isActive, nowMs, isEn);
+          tip = isEn
+            ? `Wall-clock duration of latest turn (including subagents) · Total session: ${sessTxt}`
+            : `Thời gian thực tế lượt gần nhất (tính cả subagents) · Tổng phiên: ${sessTxt}`;
+        } else {
+          tip = isEn
+            ? 'End-to-end wall-clock duration (including subagents)'
+            : 'Tổng thời gian thực tế đầu–cuối (tính cả subagents)';
+        }
+        for (const el of [detailEl, compactEl]) {
+          if (!el) continue;
+          el.hidden = false;
+          el.textContent = label;
+          el.className = info.isActive ? 'pill elapsed-active' : 'pill elapsed-pill';
+          el.title = tip;
+        }
+      }
+
       function getEffectiveZoneState(data) {
         const t = data.totals || {};
         const opt = data.optimum || {};
@@ -2875,25 +2979,36 @@
             tip: isEn ? 'Save handoff and start a fresh chat' : 'Nên lưu handoff và mở phiên mới',
           };
         }
+        const singleTurnSuffix = runway.sampleTurns === 1
+          ? (isEn ? ' (1-turn est.)' : ' (1 lượt mẫu)')
+          : '';
         if (runway.status === 'warn_reached') {
           return {
             tone: 'warn',
             label: isEn ? 'Runway' : 'Đường băng',
-            value: isEn
+            value: (isEn
               ? `~${runway.turnsToCrit} ${turnUnit(runway.turnsToCrit)} to overload`
-              : `~${runway.turnsToCrit} ${turnUnit(runway.turnsToCrit)} tới quá tải`,
-            tip: isEn ? `Avg +${fmtTok(runway.avgGrowth)}/turn` : `TB +${fmtTok(runway.avgGrowth)}/lượt`,
+              : `~${runway.turnsToCrit} ${turnUnit(runway.turnsToCrit)} tới quá tải`) + singleTurnSuffix,
+            tip: runway.sampleTurns === 1
+              ? (isEn
+                  ? `Rough estimate from 1 turn (+${fmtTok(runway.avgGrowth)}/turn) — stabilizes after 2–3 turns`
+                  : `Ước lượng sơ bộ từ 1 lượt (+${fmtTok(runway.avgGrowth)}/lượt) — sẽ chính xác hơn sau 2–3 lượt`)
+              : (isEn ? `Avg +${fmtTok(runway.avgGrowth)}/turn` : `TB +${fmtTok(runway.avgGrowth)}/lượt`),
           };
         }
         return {
           tone: runway.turnsToWarn <= 3 ? 'warn' : '',
           label: isEn ? 'Runway' : 'Đường băng',
-          value: isEn
+          value: (isEn
             ? `~${runway.turnsToWarn} ${turnUnit(runway.turnsToWarn)} to warn · ~${runway.turnsToCrit} to crit`
-            : `~${runway.turnsToWarn} ${turnUnit(runway.turnsToWarn)} tới cảnh báo · ~${runway.turnsToCrit} quá tải`,
-          tip: isEn
-            ? `Avg +${fmtTok(runway.avgGrowth)}/turn (last ${runway.sampleTurns})`
-            : `TB +${fmtTok(runway.avgGrowth)}/lượt (${runway.sampleTurns} lượt gần nhất)`,
+            : `~${runway.turnsToWarn} ${turnUnit(runway.turnsToWarn)} tới cảnh báo · ~${runway.turnsToCrit} quá tải`) + singleTurnSuffix,
+          tip: runway.sampleTurns === 1
+            ? (isEn
+                ? `Rough estimate from 1 turn (+${fmtTok(runway.avgGrowth)}/turn) — stabilizes after 2–3 turns`
+                : `Ước lượng sơ bộ từ 1 lượt (+${fmtTok(runway.avgGrowth)}/lượt) — sẽ chính xác hơn sau 2–3 lượt`)
+            : (isEn
+                ? `Avg +${fmtTok(runway.avgGrowth)}/turn (last ${runway.sampleTurns})`
+                : `TB +${fmtTok(runway.avgGrowth)}/lượt (${runway.sampleTurns} lượt gần nhất)`),
         };
       }
 
@@ -3095,6 +3210,7 @@
         statusHeroInfo.innerHTML = `
           <div class="hero-badges">
             <span class="pill ${esc(zoneInfo.zone)}">${esc(zoneInfo.label)}</span>
+            <span id="elapsedBadge" class="pill elapsed-pill" hidden></span>
             <span id="idleBadge" class="pill" hidden></span>
             <span class="pill ${esc(optTone)}" title="${esc(optTitle)}">${isEn ? 'Health:' : 'Sức khỏe:'} ${esc(opt.score ?? 100)}/100${!isEn && opt.label ? ` · ${esc(opt.label)}` : (isEn && isPendingCompact && opt.state === 'ok' ? ' · Compacted' : '')}</span>
           </div>
@@ -3132,6 +3248,19 @@
           ? `<div class="advice-diag">${esc(opt.reason)}</div>`
           : '';
 
+        const detailStepsCount = Number(data.model_step_count) || 0;
+        const detailToolsCount = Number(data.tool_call_count) || 0;
+        const detailSubSteps = Math.max(0, Number(data?.subagents?.total_steps) || 0);
+        const detailSubTools = Math.max(0, Number(data?.subagents?.total_tool_calls) || 0);
+        const detailActivityTip = (detailSubSteps > 0 || detailSubTools > 0)
+          ? (isEn
+              ? `Parent: ${detailStepsCount} steps, ${detailToolsCount} tools · Subagents: +${detailSubSteps} steps, +${detailSubTools} tools (Tree total: ${detailStepsCount + detailSubSteps} steps, ${detailToolsCount + detailSubTools} tools)`
+              : `Phiên cha: ${detailStepsCount} bước, ${detailToolsCount} tools · Subagents: +${detailSubSteps} bước, +${detailSubTools} tools (Tổng toàn cây: ${detailStepsCount + detailSubSteps} bước, ${detailToolsCount + detailSubTools} tools)`)
+          : '';
+        const detailSubNote = (detailSubSteps > 0 || detailSubTools > 0)
+          ? ` · Sub +${esc(detailSubSteps)} ${isEn ? 'steps' : 'bước'} / +${esc(detailSubTools)} tools`
+          : '';
+
         statusBody.innerHTML = `
           <div class="metrics-grid">
             <div class="metric-box">
@@ -3139,10 +3268,10 @@
               <div class="metric-v">${esc(t.cache_hit_pct ?? 0)}%</div>
               <div class="metric-note">${isEn ? 'Saved' : 'Tiết kiệm'} ${esc(fmtTok(t.tokens_saved_by_cache))} tok${missCount > 0 ? ` · ${isEn ? 'Reloaded' : 'Nạp lại'} ${esc(fmtTok(missReloaded))}` : ''}</div>
             </div>
-            <div class="metric-box">
+            <div class="metric-box"${detailActivityTip ? ` title="${esc(detailActivityTip)}"` : ''}>
               <div class="metric-k">${isEn ? 'Session Activity' : 'Hoạt động phiên'}</div>
               <div class="metric-v">${esc(data.user_turn_count)} ${isEn ? 'turns' : 'lượt'} · ${esc(data.model_step_count)} ${isEn ? 'steps' : 'bước'}</div>
-              <div class="metric-note">${esc(data.tool_call_count)} tools${esc(data.error_count > 0 ? ` · ${data.error_count} ${isEn ? 'errors' : 'lỗi'}` : '')}</div>
+              <div class="metric-note">${esc(data.tool_call_count)} tools${detailSubNote}${esc(data.error_count > 0 ? ` · ${data.error_count} ${isEn ? 'errors' : 'lỗi'}` : '')}</div>
             </div>
           </div>
           ${orchDetailHtml}
@@ -3411,12 +3540,22 @@
         const turnsCount = Number(data.user_turn_count) || 0;
         const stepsCount = Number(data.model_step_count) || 0;
         const toolsCount = Number(data.tool_call_count) || 0;
+        const subSteps = Math.max(0, Number(data?.subagents?.total_steps) || 0);
+        const subTools = Math.max(0, Number(data?.subagents?.total_tool_calls) || 0);
+        const stepsSubTxt = subSteps > 0 ? ` (+${subSteps} sub)` : '';
+        const toolsSubTxt = subTools > 0 ? ` (+${subTools} sub)` : '';
+        const activityTip = (subSteps > 0 || subTools > 0)
+          ? (isEn
+              ? `Parent: ${stepsCount} steps, ${toolsCount} tools · Subagents: +${subSteps} steps, +${subTools} tools (Tree total: ${stepsCount + subSteps} steps, ${toolsCount + subTools} tools)`
+              : `Phiên cha: ${stepsCount} bước, ${toolsCount} tools · Subagents: +${subSteps} bước, +${subTools} tools (Tổng toàn cây: ${stepsCount + subSteps} bước, ${toolsCount + subTools} tools)`)
+          : '';
         compactHeader.innerHTML = renderSessionHeaderHtml(data);
         compactMetaBar.innerHTML = `
           <span class="pill model-pill" title="${esc(modelInfo.title)}">${esc(modelInfo.text)}</span>
           <span class="pill ${esc(zoneInfo.zone)}">${esc(zoneInfo.label)}</span>
+          <span id="compactElapsedBadge" class="pill elapsed-pill" hidden></span>
           <span id="compactIdleBadge" class="pill" hidden></span>
-          <div class="compact-activity">${esc(turnsCount)} ${isEn ? 'turns' : 'lượt'} · ${esc(stepsCount)} ${isEn ? 'steps' : 'bước'} · ${esc(toolsCount)} tools</div>
+          <div class="compact-activity"${activityTip ? ` title="${esc(activityTip)}"` : ''}>${esc(turnsCount)} ${isEn ? 'turns' : 'lượt'} · ${esc(stepsCount)}${esc(stepsSubTxt)} ${isEn ? 'steps' : 'bước'} · ${esc(toolsCount)}${esc(toolsSubTxt)} tools</div>
         `;
 
         const warnMarkHtml = m.bar.warnPct > 0 && m.bar.warnPct < 100
@@ -3508,9 +3647,12 @@
           if (idleCnt > 0) parts.push(isEn ? `${idleCnt} done` : `${idleCnt} xong`);
           const subModels = Array.isArray(subObj.distinct_models) ? subObj.distinct_models.filter(Boolean) : [];
           const modelHint = subModels.length > 0 ? subModels.slice(0, 2).map((mm) => shortModelName(mm)).join(', ') + (subModels.length > 2 ? ` +${subModels.length - 2}` : '') : '';
-          const subBurnTxt = `+${fmtTok(Number(subObj.total_burn_tokens) || 0)}`;
+          const subBurnTxt = `${isEn ? 'Burn' : 'Đốt'} +${fmtTok(Number(subObj.total_burn_tokens) || 0)}`;
+          const subBtnTip = isEn
+            ? 'Open Subagents tab · Burn tokens (uncached input + output, excluding cached reads)'
+            : 'Mở tab Subagents · Token đốt (input mới + output, chưa tính cache)';
           compactSubagentsHtml = `
-            <button type="button" class="compact-subagents-line" data-open-subagents="1" title="${esc(isEn ? 'Open Subagents tab' : 'Mở tab Subagents')}">
+            <button type="button" class="compact-subagents-line" data-open-subagents="1" title="${esc(subBtnTip)}">
               <span>Subagents (${esc(subTotal)})${parts.length > 0 ? ` · ${esc(parts.join(' · '))}` : ''}</span>
               <span class="compact-subagents-meta">${modelHint ? `${esc(modelHint)} · ` : ''}${esc(subBurnTxt)}</span>
             </button>
@@ -3852,6 +3994,7 @@
         renderStatusCard(data);
         renderCompactView(data, !isNewSession);
         updateIdleIndicator();
+        updateTaskElapsedIndicator();
         renderChart(data);
         renderCompactionsDetail(data, isEn);
         renderTabContent(data, !isNewSession);
@@ -4439,6 +4582,7 @@
         if (!document.hidden) {
           load(false);
           updateIdleIndicator();
+          updateTaskElapsedIndicator();
           updateLiveSubagentTimers();
         }
       }, POLL_MS);

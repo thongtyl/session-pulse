@@ -97,6 +97,7 @@ export function buildHealthSummary(report, apiMetaOrTitle = null, subagents = nu
     run_state: metaObj ? metaObj.run_state || 'unknown' : 'unknown',
     effective_run_state: effectiveRunState,
     active_subagents: activeSubagents,
+    create_time: metaObj?.create_time || '',
     update_time: metaObj?.update_time || '',
     parent_conversation_id: metaObj?.parent_conversation_id || '',
   };
@@ -146,6 +147,9 @@ export function buildHealthSummary(report, apiMetaOrTitle = null, subagents = nu
     active_model: report.last_model || report.primary_model || 'unknown',
     primary_model: report.primary_model || 'unknown',
     models: distinctModels,
+    first_timestamp: report.first_timestamp || 0,
+    last_timestamp: report.last_timestamp || 0,
+    duration_seconds: report.duration_seconds || 0,
     last_step_timestamp: report.last_step_timestamp || 0,
     current_context: totals.current_context || 0,
     is_estimated_context: Boolean(totals.is_estimated_context || report.compaction_pending),
